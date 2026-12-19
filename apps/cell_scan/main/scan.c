@@ -274,7 +274,7 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 				while (j < n && !(out[j].pci == found[i].pci && labs(out[j].khz - khz) <= 300)) j++;
 				if (j < n && fabsf(out[j].cfo_hz) <= fabsf(found[i].cfo_hz)) continue;
 				found[i].khz = khz;
-				found[i].band = scan_band(khz);
+				found[i].band = scan_band(khz, found[i].layout >= CS_TDD_NORMAL);
 				if (!real_cell(&found[i])) continue; /* an image of a cell 16, 32 or 48 MHz away */
 				details(&found[i]);
 				if (found[i].weak && !found[i].nprb) continue; /* not confirmed by a MIB */

@@ -44,8 +44,8 @@ void scan_selftest(void);
 /* Non-zero: the scan prints each burst (power, PSS per root), each SSS verdict and each MIB try (`diag`). */
 extern int scan_diag;
 int scan_init(void);
-/* The band of a downlink frequency (the common one when bands overlap), 0 if none. */
-int scan_band(int32_t khz);
+/* Best frequency match within the detected duplex mode, 0 if unknown. */
+int scan_band(int32_t khz, bool tdd);
 /* Inclusive downlink range in kHz, clipped to the radio. False if unavailable. */
 bool scan_band_range(int band, int32_t range[2]);
 

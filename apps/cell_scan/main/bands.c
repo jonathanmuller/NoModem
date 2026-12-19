@@ -3,16 +3,19 @@
 
 #include "scan.h"
 
-/* FDD downlink bands the S3 tunes (1840-2780 MHz): band, first and last MHz x 10. */
-static const struct { uint8_t band; uint16_t lo, hi; } bands[] = {
-	{3, 18050, 18800}, {2, 19300, 19900}, {25, 19300, 19950}, {70, 19950, 20200}, {1, 21100, 21700},
-	{4, 21100, 21550}, {66, 21100, 22000}, {23, 21800, 22000}, {30, 23500, 23600}, {7, 26200, 26900},
+/* Downlink ranges in 100 kHz units. Within a duplex mode, prefer the first match. */
+static const struct { uint8_t band; uint16_t lo, hi; bool tdd; } bands[] = {
+	{3, 18050, 18800, false}, {2, 19300, 19900, false}, {25, 19300, 19950, false},
+	{70, 19950, 20200, false}, {1, 21100, 21700, false}, {4, 21100, 21550, false},
+	{66, 21100, 22000, false}, {23, 21800, 22000, false},
+	{30, 23500, 23600, false}, {7, 26200, 26900, false},
+	{38, 25700, 26200, true}, {40, 23000, 24000, true}, {41, 24960, 26900, true},
 };
 
-int scan_band(int32_t khz)
+int scan_band(int32_t khz, bool tdd)
 {
 	for (size_t i = 0; i < sizeof(bands) / sizeof(bands[0]); i++)
-		if (khz >= bands[i].lo * 100 && khz <= bands[i].hi * 100) return bands[i].band;
+		if (bands[i].tdd == tdd && khz >= bands[i].lo * 100 && khz <= bands[i].hi * 100) return bands[i].band;
 	return 0;
 }
 
