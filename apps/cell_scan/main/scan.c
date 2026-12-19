@@ -20,7 +20,7 @@
 
 extern int32_t esp_sdr_fofs_khz; /* esp_sdr_priv.h: kHz on top of the whole-MHz tune */
 
-enum { burst_n = ESP_SDR_SAMPLES_MAX, bursts = 6, raw_per_cs = CS_DEC, cyc_per_raw = 15 };
+enum { burst_n = ESP_SDR_SAMPLES_MAX, raw_per_cs = CS_DEC, cyc_per_raw = 15 };
 static const uint32_t cyc_ms = 240000U;
 static const double cyc_per_dl = 240.0 / 15.36;	/* cycles per 15.36 MS/s sample (the decoder's grid) */
 static const uint32_t pss_in_sf = 104000U;	/* the PSS's useful part 433.3 us into its subframe (FDD, normal CP) */
@@ -108,14 +108,14 @@ static int burst_cells(const struct esp_sdr_rx_burst *b, uint64_t t0, int shifts
 	return n;
 }
 
-/* One round: 6 bursts (1.02 ms) 0.85 ms apart, modulo the PSS's 5 ms: every PSS lands with its SSS (138 us
- * together) whole in one burst. */
-static int pss_round(int shifts, struct cell *found, int max)
+/* Retry missed captures at the same phase of the next 5 ms period. */
+static int pss_round(int32_t khz, int shifts, struct cell *found, int max)
 {
+	const struct scan_cadence cadence = scan_cadence_for(khz);
 	const uint64_t t_ref = sdr_cycles64();
 	int n = 0, fails = 0;
-	for (int k = 0; k < bursts; k++) {
-		uint64_t at = t_ref + (uint64_t)k * 17U * cyc_ms / 20U;
+	for (int k = 0; k < cadence.bursts; k++) {
+		uint64_t at = t_ref + (uint64_t)k * cadence.step_us * (cyc_ms / 1000U);
 		while (at < sdr_cycles64() + 2U * cyc_ms) at += 5U * cyc_ms;
 		const int64_t lead_us = (int64_t)(at - sdr_cycles64()) / 240 - 1000;
 		if (lead_us > 0) sdr_sleep_us((uint32_t)lead_us);
@@ -267,7 +267,7 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 				continue;
 			}
 			struct cell found[6];
-			const int k = pss_round(shifts, found, 6);
+			const int k = pss_round(khz, shifts, found, 6);
 			for (int i = 0; i < k && n < max; i++) {
 				/* A cell far off the LO shows at two raster points: the one nearer its offset 0 stays. */
 				int j = 0;
@@ -311,7 +311,7 @@ int scan_xtal_measure(const struct cell *cells, int n, int32_t *ppb, int *which)
 	int got = 0;
 	for (int k = 0; k < 6 && got < 4; k++) {
 		struct cell f[6];
-		const int m = pss_round(3, f, 6);
+		const int m = pss_round(c.khz, 3, f, 6);
 		for (int i = 0; i < m; i++) {
 			if (f[i].pci != c.pci) continue;
 			f[i].khz = c.khz;
@@ -342,7 +342,7 @@ void scan_lock(int32_t khz, int pci, int shifts)
 	for (int s = 0; s < 600 && sdr_console_getc() < 0; s++) {
 		const int64_t t = esp_timer_get_time();
 		struct cell f[6];
-		const int n = pss_round(shifts, f, 6);
+		const int n = pss_round(khz, shifts, f, 6);
 		int b = -1;
 		for (int i = 0; i < n; i++)
 			if ((pci < 0 || f[i].pci == pci) && (b < 0 || f[i].signal_db > f[b].signal_db)) b = i;

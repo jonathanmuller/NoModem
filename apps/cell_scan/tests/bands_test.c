@@ -5,6 +5,21 @@
 
 #include "scan.h"
 
+/* Nominal timing at 1 MS/s, 1022 full decimated samples. Round SSS leads up. */
+static void check_coverage(int32_t khz, int lead, int bursts)
+{
+	const struct scan_cadence c = scan_cadence_for(khz);
+	assert(c.bursts == bursts);
+	for (int t = 0; t < 5000; t++) {
+		bool covered = false;
+		for (int k = 0; k < c.bursts; k++) {
+			const int pos = (t + 5000 - k * c.step_us) % 5000;
+			if (pos >= lead && pos + CS_PSS_LEN <= 1022) covered = true;
+		}
+		assert(covered);
+	}
+}
+
 int main(void)
 {
 	static const int expected[][3] = {
@@ -31,5 +46,10 @@ int main(void)
 	assert(scan_band(2650000, true) == 41);
 	assert(scan_band(2650000, false) == 7);
 	assert(scan_band(2110000, true) == 0);
+	check_coverage(2110000, 72, 6);
+	check_coverage(2110000, 84, 6);
+	check_coverage(2590000, 215, 8);
+	check_coverage(2355000, 250, 8);
+	check_coverage(2650000, 250, 8);
 	return 0;
 }

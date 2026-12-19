@@ -38,6 +38,8 @@ idf.py build flash monitor
 signal (dB, relative to this board's input) and SNR. For 10 MHz cells with 2 ports, `details` shows the cell's
 SIB1: its operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity. Other widths say `details: 10 MHz
 cells only for now`. TDD sync gives a PCI, not MIB/SIB1 or crystal calibration (`TDD: not supported`); extended-CP cells (rare) may be missed. Every cell also gets one `JSON` line.
+At frequencies shared with a supported TDD band the scanner takes eight bursts instead of six per round,
+even during the default sweep. This leaves room for the longer spacing between the TDD sync symbols.
 A very strong cell (for example one cabled to the board) also reaches the radio 16, 32 or 48 MHz away from its
 frequency, because the 16 MS/s capture folds them onto each other. The scanner re-checks every cell it finds with a
 40 MS/s capture, where such copies land elsewhere, and lists only the real one.

@@ -49,6 +49,14 @@ int scan_band(int32_t khz, bool tdd);
 /* Inclusive downlink range in kHz, clipped to the radio. False if unavailable. */
 bool scan_band_range(int band, int32_t range[2]);
 
+/* A 1.02 ms capture must contain the full sync pair. FDD needs up to 151 us;
+ * TDD needs up to 317 us. Cover the 5 ms cycle even where the bands overlap. */
+struct scan_cadence { int bursts, step_us; };
+static inline struct scan_cadence scan_cadence_for(int32_t khz)
+{
+	return scan_band(khz, true) ? (struct scan_cadence){8, 625} : (struct scan_cadence){6, 850};
+}
+
 /* The crystal: the strongest cell's offset measured again (4 subframes); 0 and *ppb, or -1 (no cell with a MIB). */
 int scan_xtal_measure(const struct cell *cells, int n, int32_t *ppb, int *which);
 void scan_print(const struct cell *c, int n);
