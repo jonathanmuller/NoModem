@@ -27,19 +27,6 @@ static const uint32_t pss_in_sf = 104000U;	/* the PSS's useful part 433.3 us int
 static float *g_x0, *g_x1;			/* a burst at 1 MS/s, both phases */
 static const float raster_half_hz = 50000.0f;
 
-/* FDD downlink bands the S3 tunes (1840-2780 MHz): band, first and last MHz x 10. */
-static const struct { uint8_t band; uint16_t lo, hi; } bands[] = {
-	{3, 18050, 18800}, {2, 19300, 19900}, {25, 19300, 19950}, {70, 19950, 20200}, {1, 21100, 21700},
-	{4, 21100, 21550}, {66, 21100, 22000}, {23, 21800, 22000}, {30, 23500, 23600}, {7, 26200, 26900},
-};
-
-int scan_band(int32_t khz)
-{
-	for (size_t i = 0; i < sizeof(bands) / sizeof(bands[0]); i++)
-		if (khz >= bands[i].lo * 100 && khz <= bands[i].hi * 100) return bands[i].band;
-	return 0;
-}
-
 int scan_init(void)
 {
 	g_x0 = malloc(sizeof(float) * 4 * 1024);

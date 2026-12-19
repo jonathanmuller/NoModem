@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* From apps/cell_scan: cc -std=c11 -Imain main/bands.c tests/bands_test.c -o bands_test && ./bands_test */
+#include <assert.h>
+#include <stddef.h>
+
+#include "scan.h"
+
+int main(void)
+{
+	static const int expected[][3] = {
+		{1, 2110, 2170}, {2, 1930, 1990}, {3, 1840, 1880}, {4, 2110, 2155}, {7, 2620, 2690},
+		{23, 2180, 2200}, {25, 1930, 1995}, {30, 2350, 2360}, {66, 2110, 2200}, {70, 1995, 2020},
+	};
+	int32_t range[2];
+	for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+		assert(scan_band_range(expected[i][0], range));
+		assert(range[0] == expected[i][1] * 1000);
+		assert(range[1] == expected[i][2] * 1000);
+	}
+	assert(!scan_band_range(0, range));
+	assert(!scan_band_range(99, range));
+	/* A label is a best guess, not the inverse of a range lookup. */
+	assert(scan_band(2110000) == 1);
+	assert(scan_band(1995000) == 25);
+	assert(scan_band(2200100) == 0);
+	return 0;
+}

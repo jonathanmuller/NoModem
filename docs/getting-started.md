@@ -28,7 +28,7 @@ idf.py build flash monitor
 | Command | What |
 |---|---|
 | `scan` | Every 100 kHz of the FDD downlink bands the radio reaches (1840-1880, 1930-2020, 2110-2200, 2350-2360, 2620-2690 MHz) |
-| `scan <band>` | One band, e.g. `scan 1` |
+| `scan <band>` | One band, e.g. `scan 1`. Overlapping bands use the full reachable range of the requested band. Until SIB1 identifies the band, a cell may be labelled with another band sharing that frequency. |
 | `scan <from> <to>` | A range in MHz, e.g. `scan 2110 2170` |
 | `lock <MHz> [PCI]` | Signal meter for the strongest cell there (or that PCI), a line about every second; any key stops |
 | `xtal` / `xtal clear` | Show / forget the stored crystal correction |
