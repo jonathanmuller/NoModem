@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* The scan: per 100 kHz raster point PSS rounds (cell_search.h), SSS for the cell id, then per new FDD cell the MIB
- * (width, ports, SFN) and for 10 MHz cells SIB1 (PLMNs, TAC, cell identity, band). Receive only. */
+/* The scan: per 100 kHz raster point PSS rounds (cell_search.h), SSS for the cell id, then per normal-CP cell the MIB
+ * (width, ports, SFN) and for 10 MHz 2-port FDD cells SIB1 (PLMNs, TAC, cell identity, band). Receive only. */
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -21,9 +21,8 @@
 extern int32_t esp_sdr_fofs_khz; /* esp_sdr_priv.h: kHz on top of the whole-MHz tune */
 
 enum { burst_n = ESP_SDR_SAMPLES_MAX, raw_per_cs = CS_DEC, cyc_per_raw = 15 };
-static const uint32_t cyc_ms = 240000U;
+static const uint32_t cyc_ms = SCAN_CYCLES_MS;
 static const double cyc_per_dl = 240.0 / 15.36;	/* cycles per 15.36 MS/s sample (the decoder's grid) */
-static const uint32_t pss_in_sf = 104000U;	/* the PSS's useful part 433.3 us into its subframe (FDD, normal CP) */
 static float *g_x0, *g_x1;			/* a burst at 1 MS/s, both phases */
 static const float raster_half_hz = 50000.0f;
 
@@ -164,8 +163,8 @@ static uint64_t next_sf(uint64_t frame_start, unsigned period, unsigned phase)
 static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_burst *b, float *cfo, bool *precise)
 {
 	for (int attempt = 0; attempt < 6; attempt++) {
-		int start, fst, sf;
-		float coh;
+		int start, fst = -1, sf = -1;
+		float coh = 0;
 		const uint64_t at = next_sf(*frame_start, 10, 0);
 		if (capture_sf(at, b, &start) != 0) continue;
 		esp_sdr_dl_set_cfo(0.0f);
@@ -178,13 +177,13 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 		if (scan_diag)
 			P("diag   MIB try %d: sync %s (sf %d coherence %.2f, start %d vs %d), cfo %+.0f Hz, decode %d\n", attempt,
 			  *precise ? "precise" : "not used", sf, coh, fst, start, esp_sdr_dl_get_cfo(), mrc);
-		if (mrc != 1) continue;
+		if (mrc != 1 || mib.nprb <= 0) continue; /* reserved bandwidth */
 		*frame_start = at;
 		*cfo = esp_sdr_dl_get_cfo();
 		c->nprb = mib.nprb;
 		c->ports = mib.ports;
 		c->sfn = mib.sfn;
-		if (mib.nprb == 50 && mib.ports == 2 && esp_sdr_cell_regs_build(c->pci, mib.phich_res, mib.phich_ext) != 0)
+		if (scan_sib1_supported(c) && esp_sdr_cell_regs_build(c->pci, mib.phich_res, mib.phich_ext) != 0)
 			return -EINVAL;
 		return 1;
 	}
@@ -228,21 +227,23 @@ static bool real_cell(const struct cell *c)
 	return false;
 }
 
-/* A new cell found at the tuned point: null its offset (crystal), MIB, then SIB1 (10 MHz, 2 ports). */
+/* A new cell found at the tuned point: null its offset (crystal), MIB, then SIB1 (FDD, 10 MHz, 2 ports). */
 static void details(struct cell *c)
 {
-	if (c->layout != CS_FDD_NORMAL) return;
+	uint64_t frame_start;
+	if (!scan_frame_start(c, &frame_start)) return;
 	const int32_t ppb_was = esp_sdr_get_freq_corr_ppb(), ppb = ppb_for(ppb_was, c->cfo_hz, c->khz);
 	if (esp_sdr_set_freq_corr_ppb(ppb) != 0) goto out;
 	sdr_sleep_ms(2);
 	esp_sdr_dl_set_pci(c->pci);
-	uint64_t frame_start = c->t_pss - pss_in_sf - (uint64_t)c->sf * cyc_ms;
 	struct esp_sdr_rx_burst b;
 	float cfo = 0;
-	if (read_mib(c, &frame_start, &b, &cfo, &c->xtal_ok) == 1) {
+	bool precise = false;
+	if (read_mib(c, &frame_start, &b, &cfo, &precise) == 1) {
+		c->xtal_ok = precise && c->layout == CS_FDD_NORMAL;
 		c->ppb = ppb_for(ppb, cfo, c->khz);
 		c->cfo_hz = (float)(ppb_was - c->ppb) * hz_of(c->khz) * 1e-9f; /* the precise offset at the scan's value */
-		if (c->nprb == 50 && c->ports == 2) read_sib1(c, frame_start, &b);
+		if (scan_sib1_supported(c)) read_sib1(c, frame_start, &b);
 	}
 out:
 	(void)esp_sdr_set_freq_corr_ppb(ppb_was);
@@ -383,9 +384,10 @@ void scan_print(const struct cell *c, int n)
 	P("\n   MHz   band  PCI  type  width   ports  signal (dB, relative)  SNR (dB)  details\n");
 	for (int i = 0; i < n; i++, c++) {
 		char details[96] = "";
-		if (c->layout >= CS_TDD_NORMAL) snprintf(details, sizeof(details), "TDD: not supported");
-		else if (c->layout == CS_FDD_EXT) snprintf(details, sizeof(details), "extended CP: not supported");
+		if (c->layout == CS_FDD_EXT || c->layout == CS_TDD_EXT)
+			snprintf(details, sizeof(details), "extended CP: not supported");
 		else if (!c->nprb) snprintf(details, sizeof(details), "no MIB (weak?)");
+		else if (c->layout == CS_TDD_NORMAL) snprintf(details, sizeof(details), "TDD: no SIB1");
 		else if (c->sib1) {
 			char p[64];
 			plmns(c, p, sizeof(p));

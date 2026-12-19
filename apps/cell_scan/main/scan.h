@@ -20,13 +20,13 @@ int sib1_cell(const uint8_t *b, int size, struct sib1_info *out);
 
 struct cell {
 	int32_t khz;		/* the raster point */
-	int pci, sf, band;
+	int pci, sf, band;	/* sf: half-frame indicated by SSS (0 or 5) */
 	enum cs_layout layout;
 	float signal_db, snr_db, cfo_hz, sss;
-	uint64_t t_pss;		/* cycle count at the PSS's useful part (subframe sf) */
+	uint64_t t_pss;		/* cycle count at the PSS's useful part */
 	int nprb, ports, sfn;	/* nprb 0: no MIB */
 	int32_t ppb;		/* the crystal value this cell gives (with a MIB) */
-	bool xtal_ok;		/* ppb from the CRS sync (precise), not only the PSS */
+	bool xtal_ok;		/* precise CRS sync and valid MIB on normal FDD */
 	bool weak;		/* a weak SSS: kept only with a MIB */
 	bool sib1;
 	struct sib1_info si;
@@ -55,6 +55,26 @@ struct scan_cadence { int bursts, step_us; };
 static inline struct scan_cadence scan_cadence_for(int32_t khz)
 {
 	return scan_band(khz, true) ? (struct scan_cadence){8, 625} : (struct scan_cadence){6, 850};
+}
+
+#define SCAN_CYCLES_MS 240000U
+/* TS 36.211 6.11.1.2, normal CP. From the half-frame boundary to the useful PSS:
+ * FDD symbol 6: 13312 Ts; TDD symbol 2 of the next subframe: 30720 + 4544 Ts.
+ * Use an equivalent boundary one frame later if the counter started mid-frame. */
+static inline bool scan_frame_start(const struct cell *c, uint64_t *start)
+{
+	if (c->sf != 0 && c->sf != 5) return false;
+	uint32_t offset = (uint32_t)c->sf * SCAN_CYCLES_MS;
+	if (c->layout == CS_FDD_NORMAL) offset += 104000U;
+	else if (c->layout == CS_TDD_NORMAL) offset += SCAN_CYCLES_MS + 35500U;
+	else return false;
+	*start = c->t_pss < offset ? c->t_pss + 10U * SCAN_CYCLES_MS - offset : c->t_pss - offset;
+	return true;
+}
+
+static inline bool scan_sib1_supported(const struct cell *c)
+{
+	return c->layout == CS_FDD_NORMAL && c->nprb == 50 && c->ports == 2;
 }
 
 /* The crystal: the strongest cell's offset measured again (4 subframes); 0 and *ppb, or -1 (no cell with a MIB). */

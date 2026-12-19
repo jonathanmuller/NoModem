@@ -35,9 +35,11 @@ idf.py build flash monitor
 | `selftest` | Made-up cells through the detector: should end with `0 wrong` and `0 phantoms` |
 
 **The table:** frequency, band, cell number (PCI), FDD or TDD, width and antenna ports (from the cell's MIB),
-signal (dB, relative to this board's input) and SNR. For 10 MHz cells with 2 ports, `details` shows the cell's
-SIB1: its operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity. Other widths say `details: 10 MHz
-cells only for now`. TDD sync gives a PCI, not MIB/SIB1 or crystal calibration (`TDD: not supported`); extended-CP cells (rare) may be missed. Every cell also gets one `JSON` line.
+signal (dB, relative to this board's input) and SNR. The scanner attempts a MIB for normal-CP FDD and TDD cells.
+TDD frame timing is host-tested, not yet verified over the air. A TDD MIB can supply width and ports, but TDD
+cells are not used for crystal calibration or SIB1 (`TDD: no SIB1`). Only 10 MHz FDD cells with 2 ports are
+eligible for SIB1: operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity. Extended-CP cells
+are sync-only. Every cell also gets one `JSON` line.
 At frequencies shared with a supported TDD band the scanner takes eight bursts instead of six per round,
 even during the default sweep. This leaves room for the longer spacing between the TDD sync symbols.
 A very strong cell (for example one cabled to the board) also reaches the radio 16, 32 or 48 MHz away from its
