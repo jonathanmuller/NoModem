@@ -1,0 +1,48 @@
+name: Cell search
+on:
+  pull_request:
+    paths:
+      - 'apps/search_test/**'
+      - 'apps/standalone_rx/**'
+      - 'apps/cell_scan/**'
+      - '.github/workflows/search.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C apps/search_test check
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    strategy:
+      matrix:
+        target: [esp32, esp32c3, esp32c6, esp32s3]
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        env:
+          IDF_TARGET: ${{ matrix.target }}
+        run: |
+          . "$IDF_PATH/export.sh"
+          if [ "$IDF_TARGET" = esp32s3 ]; then
+            cd apps/cell_scan
+          else
+            cd apps/search_test
+          fi
+          idf.py build
+  receiver:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    strategy:
+      matrix:
+        target: [esp32, esp32c3, esp32c6]
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          apps/standalone_rx/build.sh "${{ matrix.target }}"

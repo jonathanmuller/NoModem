@@ -31,6 +31,8 @@ void cs_pss_value(int nid2, int n, float *re, float *im);
 float cs_cic(float f);
 
 int pss_init(void);	/* 0, -1 (memory) */
+/* Borrow 12,288 floats, 16-byte aligned, until pss_free(). */
+int pss_init_workspace(float *storage, unsigned floats);
 void pss_free(void);
 /* Raw receive words (I bits 19:10, Q 9:0) from sample phase: mean removed, CIC2 / 16; complex (re, im) pairs. */
 int cs_decimate_by(const uint32_t *words, int n, int d, int phase, float *out); /* CIC2 / d */

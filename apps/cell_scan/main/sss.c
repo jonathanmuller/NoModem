@@ -5,6 +5,10 @@
 #include <string.h>
 
 #include "cell_search.h"
+#if defined(LTE_REUSE_CAPTURE) && defined(ESP_PLATFORM)
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 
 static const float two_pi = 6.28318530718f;
 /* The SSS's useful start before the PSS's, in samples at CS_FS: FDD normal, FDD extended, TDD normal, TDD extended. */
@@ -45,11 +49,24 @@ static bool tones(const float *x, int n, float t, float cfo, float y[62][2])
 	for (int k = 0; k < 62; k++) {
 		const float f = (cs_tone_hz(k) + cfo) / CS_FS;
 		float re = 0, im = 0;
+#ifdef LTE_REUSE_CAPTURE
+		/* Rotate one step per sample instead of evaluating 67 sin/cos pairs. */
+		const float step = -two_pi * f;
+		const float dc = cosf(step), ds = sinf(step);
+		float c = cosf(step * (i0 - t)), s = sinf(step * (i0 - t));
+#endif
 		for (int m = 0; m < CS_PSS_LEN; m++) {
+#ifndef LTE_REUSE_CAPTURE
 			const float a = -two_pi * f * ((float)(i0 + m) - t), c = cosf(a), s = sinf(a);
+#endif
 			const float xr = x[2 * (i0 + m)], xi = x[2 * (i0 + m) + 1];
 			re += xr * c - xi * s;
 			im += xr * s + xi * c;
+#ifdef LTE_REUSE_CAPTURE
+			const float next = c * dc - s * ds;
+			s = s * dc + c * ds;
+			c = next;
+#endif
 		}
 		y[k][0] = re;
 		y[k][1] = im;
@@ -104,6 +121,10 @@ int cs_identify(const float *x0, int n0, const float *x1, int n1, const struct p
 {
 	memset(out, 0, sizeof(*out));
 	for (int c = 0; c < CS_PSS_CANDS && cands[c].metric > 0; c++) {
+#if defined(LTE_REUSE_CAPTURE) && defined(ESP_PLATFORM)
+		/* Software-float identification can exceed the idle watchdog period. */
+		vTaskDelay(2);
+#endif
 		struct pss_cand a = cands[c], b = cands[c];
 		pss_refine(x0, n0, &a);
 		pss_refine(x1, n1, &b);

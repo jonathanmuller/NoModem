@@ -1,0 +1,42 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index bb82010..8a85b00 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -65,9 +65,12 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
+     list(APPEND sources "common/burst_gain_table.c")
+ endif()
+
++set(search_dir "${NOMODEM}/apps/search_test/main")
++set(scan_dir "${NOMODEM}/apps/cell_scan/main")
++list(APPEND sources "${search_dir}/fft.c" "${search_dir}/search.c" "${scan_dir}/pss.c" "${scan_dir}/sss.c" "${scan_dir}/synth.c")
+ idf_component_register(SRCS "${receiver}" ${sources}
+     LDFRAGMENTS ${fragments}
+-    PRIV_INCLUDE_DIRS "common" ${target_includes} "diagnostics"
++    PRIV_INCLUDE_DIRS "common" ${target_includes} "diagnostics" "${search_dir}" "${scan_dir}" "${NOMODEM}/apps/standalone_rx"
+     REQUIRES ${dependencies})
+
+ # Regenerate at build time (not only CMake configure time). The embedded record
+@@ -114,3 +117,7 @@ endif()
+ if(IDF_TARGET STREQUAL "esp32h2")
+     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=write_gain_mem")
+ endif()
++
++if(IDF_TARGET STREQUAL "esp32c3" OR IDF_TARGET STREQUAL "esp32c6")
++    target_compile_definitions(${COMPONENT_LIB} PRIVATE LTE_REUSE_CAPTURE)
++endif()
+diff --git a/main/common/burst_commands.h b/main/common/burst_commands.h
+index 687b521..8138ed8 100644
+--- a/main/common/burst_commands.h
++++ b/main/common/burst_commands.h
+@@ -9,9 +9,11 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include "rx_tuning.h"
++#include "lte_command.h"
+
+ /* Returns true if the line was one of these commands (answered or rejected). */
+ static bool burst_common_command(char *line) {
++    if (lte_command(line)) return true;
+     unsigned n, rate, format, repeats;
+     char extra;
+     uint64_t nonce;
