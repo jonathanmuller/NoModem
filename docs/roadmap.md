@@ -11,7 +11,7 @@ antenna and a PC are enough.
 | SIB1 details for 5 and 15 MHz cells (and 3 / 1.4 MHz) | Today `details: 10 MHz cells only for now`; the any-cell tables already cover 6-100 PRB | good first issue |
 | SIB1 for 1-port and 4-port cells | Today 2-port only (`details: 2-port cells only for now`) | good first issue |
 | Weak cells: MIB over several frames | One frame today: cells below about -4 dB SNR show `no MIB (weak?)` | |
-| TDD cells | Found and named today (`TDD: not supported`); MIB/SIB1 need the TDD subframe layout | |
+| TDD cells | Validate normal-CP MIB timing over the air, then add TDD SIB1. Crystal calibration remains FDD-only. | |
 | Extended cyclic prefix | Rare; detection is weak today and there are no details | |
 | More bands | Only what the S3 radio tunes to (1840-2690 MHz in parts); a board that reaches more, or a report of what yours reaches | good first issue (board report) |
 | Faster full scan | About 3000 points; the search per point could skip quiet points earlier | |

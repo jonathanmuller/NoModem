@@ -70,14 +70,8 @@ static void cmd_scan(char **w, int n)
 		ranges = (const int32_t (*)[2])r, count = 1;
 	} else if (n == 2) {
 		const int band = atoi(w[1]);
-		r[0][0] = r[0][1] = 0;
-		for (int32_t k = 1840000; k <= 2780000; k += 100)
-			if (scan_band(k) == band) {
-				if (!r[0][0]) r[0][0] = k;
-				r[0][1] = k;
-			}
-		if (!r[0][0]) {
-			P("scan: band %d is not an FDD band this radio reaches\n", band);
+		if (!scan_band_range(band, r[0])) {
+			P("scan: band %d is not a supported band\n", band);
 			return;
 		}
 		ranges = (const int32_t (*)[2])r, count = 1;

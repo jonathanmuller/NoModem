@@ -28,16 +28,20 @@ idf.py build flash monitor
 | Command | What |
 |---|---|
 | `scan` | Every 100 kHz of the FDD downlink bands the radio reaches (1840-1880, 1930-2020, 2110-2200, 2350-2360, 2620-2690 MHz) |
-| `scan <band>` | One band, e.g. `scan 1` |
+| `scan <band>` | One band, e.g. `scan 1` (FDD) or `scan 38` (TDD). TDD bands 38, 40 and 41 are opt-in, not part of the default sweep. Overlapping bands use the full reachable range of the requested band. Until SIB1 identifies the band, a cell may be labelled with another band sharing that frequency and duplex mode. For example, 2590 MHz TDD can belong to band 38 or 41; the scanner reports 38 as a best guess. |
 | `scan <from> <to>` | A range in MHz, e.g. `scan 2110 2170` |
 | `lock <MHz> [PCI]` | Signal meter for the strongest cell there (or that PCI), a line about every second; any key stops |
 | `xtal` / `xtal clear` | Show / forget the stored crystal correction |
 | `selftest` | Made-up cells through the detector: should end with `0 wrong` and `0 phantoms` |
 
 **The table:** frequency, band, cell number (PCI), FDD or TDD, width and antenna ports (from the cell's MIB),
-signal (dB, relative to this board's input) and SNR. For 10 MHz cells with 2 ports, `details` shows the cell's
-SIB1: its operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity. Other widths say `details: 10 MHz
-cells only for now`. TDD cells are listed as not supported; extended-CP cells (rare) may be missed. Every cell also gets one `JSON` line.
+signal (dB, relative to this board's input) and SNR. The scanner attempts a MIB for normal-CP FDD and TDD cells.
+TDD frame timing is host-tested, not yet verified over the air. A TDD MIB can supply width and ports, but TDD
+cells are not used for crystal calibration or SIB1 (`TDD: no SIB1`). Only 10 MHz FDD cells with 2 ports are
+eligible for SIB1: operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity. Extended-CP cells
+are sync-only. Every cell also gets one `JSON` line.
+At frequencies shared with a supported TDD band the scanner takes eight bursts instead of six per round,
+even during the default sweep. This leaves room for the longer spacing between the TDD sync symbols.
 A very strong cell (for example one cabled to the board) also reaches the radio 16, 32 or 48 MHz away from its
 frequency, because the 16 MS/s capture folds them onto each other. The scanner re-checks every cell it finds with a
 40 MS/s capture, where such copies land elsewhere, and lists only the real one.
