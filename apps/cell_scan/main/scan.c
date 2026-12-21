@@ -172,29 +172,36 @@ static uint64_t next_sf(uint64_t frame_start, unsigned period, unsigned phase)
  * CRS, coherence >= 0.8 as phy10's read_mib; else the PSS's estimate stands). 1, 0 (none), or -errno. */
 static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_burst *b, float *cfo, bool *precise)
 {
+	*precise = false;
 	for (int attempt = 0; attempt < 6; attempt++) {
-		int start, fst, sf;
-		float coh;
+		int start = 0, fst = 0, sf = -1;
+		float coh = 0.0f;
 		const uint64_t at = next_sf(*frame_start, 10, 0);
 		if (capture_sf(at, b, &start) != 0) continue;
 		esp_sdr_dl_set_cfo(0.0f);
-		*precise = esp_sdr_dl_sync(b->words, (int)b->count, &fst, &sf, &coh, NULL) == 0 && sf == 0 &&
-			   coh >= 0.8f && abs(fst - start) < 40;
-		if (*precise) start = fst;
+		const int sync_rc = esp_sdr_dl_sync(b->words, (int)b->count, &fst, &sf, &coh, NULL);
+		const bool p = sync_rc == 0 && sf == 0 && coh >= 0.8f && abs(fst - start) < 40;
+		if (p) start = fst;
 		else esp_sdr_dl_set_cfo(0.0f);
 		struct esp_sdr_mib mib;
 		const int mrc = esp_sdr_mib_decode(b->words, (int)b->count, start, &mib);
-		if (scan_diag)
-			P("diag   MIB try %d: sync %s (sf %d coherence %.2f, start %d vs %d), cfo %+.0f Hz, decode %d\n", attempt,
-			  *precise ? "precise" : "not used", sf, coh, fst, start, esp_sdr_dl_get_cfo(), mrc);
+		if (scan_diag) {
+			if (sync_rc == 0)
+				P("diag   MIB try %d: sync %s (sf %d coherence %.2f, start %d vs %d), cfo %+.0f Hz, decode %d\n",
+				  attempt, p ? "precise" : "not used", sf, coh, fst, start, esp_sdr_dl_get_cfo(), mrc);
+			else
+				P("diag   MIB try %d: sync failed (%d, start %d), cfo %+.0f Hz, decode %d\n",
+				  attempt, sync_rc, start, esp_sdr_dl_get_cfo(), mrc);
+		}
 		if (mrc != 1) continue;
+		if (mib.nprb == 50 && mib.ports == 2 && esp_sdr_cell_regs_build(c->pci, mib.phich_res, mib.phich_ext) != 0)
+			return -EINVAL;
+		*precise = p;
 		*frame_start = at;
 		*cfo = esp_sdr_dl_get_cfo();
 		c->nprb = mib.nprb;
 		c->ports = mib.ports;
 		c->sfn = mib.sfn;
-		if (mib.nprb == 50 && mib.ports == 2 && esp_sdr_cell_regs_build(c->pci, mib.phich_res, mib.phich_ext) != 0)
-			return -EINVAL;
 		return 1;
 	}
 	return 0;
@@ -248,8 +255,11 @@ static void details(struct cell *c)
 	uint64_t frame_start = c->t_pss - pss_in_sf - (uint64_t)c->sf * cyc_ms;
 	struct esp_sdr_rx_burst b;
 	float cfo = 0;
-	if (read_mib(c, &frame_start, &b, &cfo, &c->xtal_ok) == 1) {
+	bool precise = false;
+	c->xtal_ok = false;
+	if (read_mib(c, &frame_start, &b, &cfo, &precise) == 1) {
 		c->ppb = ppb_for(ppb, cfo, c->khz);
+		c->xtal_ok = precise;
 		c->cfo_hz = (float)(ppb_was - c->ppb) * hz_of(c->khz) * 1e-9f; /* the precise offset at the scan's value */
 		if (c->nprb == 50 && c->ports == 2) read_sib1(c, frame_start, &b);
 	}
@@ -330,7 +340,8 @@ int scan_xtal_measure(const struct cell *cells, int n, int32_t *ppb, int *which)
 {
 	int best = -1;
 	for (int i = 0; i < n; i++)
-		if (cells[i].xtal_ok && (best < 0 || cells[i].signal_db > cells[best].signal_db)) best = i;
+		if (cells[i].nprb > 0 && cells[i].xtal_ok && (best < 0 || cells[i].signal_db > cells[best].signal_db))
+			best = i;
 	if (best < 0) return -1;
 	*which = best;
 	struct cell c = cells[best];
@@ -344,7 +355,7 @@ int scan_xtal_measure(const struct cell *cells, int n, int32_t *ppb, int *which)
 			if (f[i].pci != c.pci) continue;
 			f[i].khz = c.khz;
 			details(&f[i]);
-			if (f[i].xtal_ok) v[got++] = f[i].ppb;
+			if (f[i].nprb > 0 && f[i].xtal_ok) v[got++] = f[i].ppb;
 		}
 	}
 	if (got == 0) return -1;
