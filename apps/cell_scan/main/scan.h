@@ -15,6 +15,7 @@ struct sib1_info {
 	} plmn[6];
 	unsigned tac, cell_id;
 	bool barred, tdd;
+	uint8_t assignment, special_pattern; /* TDD-Config */
 };
 int sib1_cell(const uint8_t *b, int size, struct sib1_info *out);
 
@@ -23,11 +24,13 @@ struct cell {
 	int pci, sf, band;
 	enum cs_layout layout;
 	float signal_db, snr_db, cfo_hz, sss;
-	uint64_t t_pss;		/* cycle count at the PSS's useful part (subframe sf) */
+	uint64_t t_pss;		/* cycle count at the PSS's useful part (subframe sf, TDD: sf + 1) */
 	int nprb, ports, sfn;	/* nprb 0: no MIB */
 	int32_t ppb;		/* the crystal value this cell gives (with a MIB) */
 	bool xtal_ok;		/* ppb from the CRS sync (precise), not only the PSS */
 	bool weak;		/* a weak SSS: kept only with a MIB */
+	uint8_t phich_res;	/* TDD: build the REGs once per PHICH multiplier */
+	bool phich_ext;
 	bool sib1;
 	bool sib1_no_mem; /* 15/20 MHz: no memory for the decoder (no PSRAM) */
 	struct sib1_info si;

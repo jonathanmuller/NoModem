@@ -31,8 +31,10 @@ extern int l20_nprb;
 extern int l20_pci, l20_ports;
 #define L20_VSHIFT (l20_pci % 6)
 #if CONFIG_LTE_PHY_ANY_CELL
+extern bool l20_tdd;
 #define L20_FOUR (l20_ports == 4)
 #else
+#define l20_tdd false
 #define L20_FOUR 0
 #endif
 #define L20_BUFS 3

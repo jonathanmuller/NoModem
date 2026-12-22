@@ -28,6 +28,7 @@ static bool has_crs(int l)
  * centre 6 PRB. */
 static bool centre_reserved(unsigned sf, int l)
 {
+	if (l20_tdd) return sf == 5U && l == 13; /* SIB1: SSS last, PSS in subframe 6 */
 	return (sf == 0U || sf == 5U) && ((l >= 5 && l <= 6) || (sf == 0U && l >= 7 && l <= 10));
 }
 

@@ -22,7 +22,11 @@ static unsigned bits(const uint8_t *b, int size, int *pos, int count, bool *bad)
 static int digits(const uint8_t *b, int size, int *pos, int n, bool *bad)
 {
 	int v = 0;
-	for (int i = 0; i < n; i++) v = 10 * v + (int)bits(b, size, pos, 4, bad);
+	for (int i = 0; i < n; i++) {
+		unsigned d = bits(b, size, pos, 4, bad);
+		if (d > 9) *bad = true;
+		v = 10 * v + (int)d;
+	}
 	return v;
 }
 
@@ -55,5 +59,25 @@ int sib1_cell(const uint8_t *b, int size, struct sib1_info *out)
 	if (optional & 4) (void)bits(b, size, &pos, 6, &bad); /* p-Max */
 	out->band = (int)bits(b, size, &pos, 6, &bad) + 1; /* 64: a band above 64, in an extension (not read) */
 	out->tdd = (optional & 2) != 0;
-	return bad ? -1 : 0;
+	if (bad) return -1;
+	if (!out->tdd) return 0;
+	/* 36.331: schedulingInfoList precedes TDD-Config. SIB-Type is
+	 * extensible, so the normally small extension index is not 4 bits. */
+	unsigned schedules = bits(b, size, &pos, 5, &bad) + 1;
+	for (unsigned i = 0; i < schedules; i++) {
+		unsigned period = bits(b, size, &pos, 3, &bad);
+		unsigned mapped = bits(b, size, &pos, 5, &bad);
+		if (bad || period > 6) return -1;
+		for (unsigned j = 0; j < mapped; j++) {
+			bool ext = bits(b, size, &pos, 1, &bad);
+			if (ext && bits(b, size, &pos, 1, &bad)) return -1;
+			(void)bits(b, size, &pos, ext ? 6 : 4, &bad);
+		}
+	}
+	out->assignment = bits(b, size, &pos, 3, &bad);
+	out->special_pattern = bits(b, size, &pos, 4, &bad);
+	if (bits(b, size, &pos, 3, &bad) > 6) return -1; /* si-WindowLength */
+	(void)bits(b, size, &pos, 5, &bad); /* systemInfoValueTag */
+	if (bad || out->assignment > 6 || out->special_pattern > 8 || out->plmn[0].mcc < 0) return -1;
+	return 0;
 }

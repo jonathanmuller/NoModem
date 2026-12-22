@@ -274,7 +274,7 @@ Step by step, with hardware, crystal and troubleshooting: **[Getting started](do
 
 | Not yet: help wanted | |
 |---|---|
-| Scanner details for 20 MHz, 5 and 15 MHz cells, TDD | ⬜ |
+| Scanner details for narrower cells and more TDD configurations | ⬜ |
 | 20 MHz: DNS every time, then sockets (needs less memory) | 🧪 |
 | Longer links (today a link ends after about a minute, then reconnects) | ⬜ |
 | Faster uplink (today 0.4 to 2 s per small packet) | ⬜ |
@@ -312,9 +312,9 @@ NoModem has no token or coin. Any crypto using its name isn't mine.
   and radio); modules with octal flash may need another flash mode in `menuconfig`.
 - **Crystal correction per board:** run the scanner once (it stores the value), or set `LTE_BOARD_XTAL_PPB`.
 - **The scanner** received cells in bands 1, 3 and 7 so far. The radio also tunes to 1840-1880, 1930-2020,
-  2110-2200, 2350-2360 and 2620-2690 MHz (all or part of bands 2, 4, 23, 25, 30, 66, 70): untested. It names TDD
-  cells but reads no more of them, may miss extended-CP cells (rare); operator and area details come from 10 MHz
-  cells with 2 ports; weak cells may show without details.
+  2110-2200, 2350-2360 and 2620-2690 MHz (all or part of bands 2, 4, 23, 25, 30, 66, 70): untested. The scanner reads
+  the MIB on normal-CP TDD cells too. Operator and area details need 10, 15 or 20 MHz FDD (2 or 4 ports) or
+  20 MHz TDD (2 ports), with PSRAM for 15 and 20 MHz. Weak cells may show without details.
 - **Links are short:** a link ends after about one minute (or 20 uplink packets); the library then connects
   again by itself. Apps must expect lost packets and reconnects.
 - **Small packets:** MTU 80 bytes: keep UDP payloads to 52 bytes.
