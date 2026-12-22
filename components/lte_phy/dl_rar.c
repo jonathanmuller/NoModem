@@ -2222,31 +2222,34 @@ int esp_sdr_msg4_from_capture(const uint32_t *words, int n, int start, int subfr
 	return rc < 0 ? rc : crc ? grant.K / 8 - ESP_SDR_RAR_CRC_BYTES : 0;
 }
 
+enum mib_mode { MIB_NORMAL, MIB_FSTD, MIB_SMOOTH };
+
 #if CONFIG_LTE_PHY_ANY_CELL
-/* 4 ports: SFBC-FSTD (36.211 6.3.4.3), the pairs alternate between ports 0/2 and 1/3 (2 and 3 from symbol 8). Tried
- * when the 2-port demodulation (also right for 1 port) gives no CRC. */
-static bool g_mib_fstd;
-static int mib_decode_once(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib);
-DL_COLD int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib)
+/* Weak four-port retry: triangular average (rms ~7 pilot spacings), evaluated
+ * only at the knots needed to interpolate the central six RB. Reuse ref. */
+static void mib_smooth(cplxf *h, cplxf *tmp)
 {
-	g_mib_fstd = false;
-	int ret = mib_decode_once(words, n, start, mib);
-	if (ret == 0) {
-		g_mib_fstd = true;
-		ret = mib_decode_once(words, n, start, mib);
-		if (ret == 1 && mib->ports != 4) {
-			memset(mib, 0, sizeof(*mib));
-			ret = 0;
-		}
+	const int first = (NCRS - 12) / 2 - 1, last = (NCRS + 12) / 2;
+	for (int i = first; i <= last; i++) {
+		cplxf sum = 17.0f * h[i];
+		for (int d = 1; d < 17; d++) sum += (17 - d) * (h[i - d] + h[i + d]);
+		tmp[i] = sum * (1.0f / (17 * 17));
 	}
-	return ret;
+	for (int i = first; i <= last; i++) h[i] = tmp[i];
 }
-#define MIB_DECODE mib_decode_once
-#else
-#define MIB_DECODE esp_sdr_mib_decode
+
+static bool mib_has_pilots(int n, int start)
+{
+	int off[NSYM];
+	sym_offsets(off);
+	/* The last interpolated output consumes a right neighbour too. */
+	int64_t last = (int64_t)start + off[11] + NFFT - 1;
+	return start >= -off[7] && last * RS_DOWN / RS_UP + 1 < n;
+}
 #endif
 
-DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib)
+static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib,
+				  enum mib_mode mode)
 {
 	memset(mib, 0, sizeof(*mib));
 	pusch_arena_reset();
@@ -2262,7 +2265,7 @@ DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_m
 	cplxf *hp2 = pusch_arena_alloc(sizeof(cplxf) * NCRS), *hp3 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
 	if (!hp2 || !hp3) return -13;
 	int off2 = 0, off3 = 0;
-	if (g_mib_fstd) {
+	if (mode != MIB_NORMAL) {
 		demod_symbol(words, n, start, 8, td);
 		crs_ref(1, 1, 1, ref, kp, sb);
 		off2 = kp[0];
@@ -2279,6 +2282,23 @@ DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_m
 	crs_ref(1, 0, 1, ref, kp, sb);
 	int off1 = kp[0];
 	for (int i = 0; i < NCRS; i++) hp1[i] = grid_at(td, kp[i]) * conjf(ref[i]);
+#if CONFIG_LTE_PHY_ANY_CELL
+	if (mode == MIB_SMOOTH) {
+		demod_symbol(words, n, start, 11, td);
+		for (int port = 0; port < 2; port++) {
+			/* Slot symbol 4 swaps the combs. Align to symbol 0 before averaging. */
+			crs_ref(1, 4, 1 - port, ref, kp, sb);
+			for (int i = 0; i < NCRS; i++) ref[i] = grid_at(td, kp[i]) * conjf(ref[i]);
+			cplxf *h = port ? hp1 : hp0;
+			int off = port ? off1 : off0;
+			for (int i = 0; i < NCRS; i++) h[i] = 0.5f * (h[i] + crs_interp(ref, kp[0], 6 * i + off));
+			mib_smooth(h, ref);
+		}
+		mib_smooth(hp2, ref);
+		mib_smooth(hp3, ref);
+		demod_symbol(words, n, start, 7, td);
+	}
+#endif
 	int m = 0;
 	const int vs3 = (PCI % 6) % 3;
 	for (int l = 7; l <= 10; l++) {
@@ -2294,14 +2314,15 @@ DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_m
 			cplxf h0 = 0.5f * (crs_interp(hp0, off0, ka) + crs_interp(hp0, off0, kb));
 			cplxf h1 = 0.5f * (crs_interp(hp1, off1, ka) + crs_interp(hp1, off1, kb));
 #if CONFIG_LTE_PHY_ANY_CELL
-			if (g_mib_fstd && (p / 2) % 2 == 0) {	/* ports 0 and 2 */
+			if (mode != MIB_NORMAL && (p / 2) % 2 == 0) {	/* ports 0 and 2 */
 				h1 = 0.5f * (crs_interp(hp2, off2, ka) + crs_interp(hp2, off2, kb));
-			} else if (g_mib_fstd) {		/* ports 1 and 3 */
+			} else if (mode != MIB_NORMAL) {		/* ports 1 and 3 */
 				h0 = h1;
 				h1 = 0.5f * (crs_interp(hp3, off3, ka) + crs_interp(hp3, off3, kb));
 			}
 #endif
-			float nn = crealf(h0 * conjf(h0) + h1 * conjf(h1)) + 1e-9f;
+			/* Keep matched-filter reliability on the retry; don't amplify fades. */
+			float nn = mode == MIB_SMOOTH ? 1.0f : crealf(h0 * conjf(h0) + h1 * conjf(h1)) + 1e-9f;
 			cplxf d0 = (conjf(h0) * r0 + h1 * conjf(r1)) / nn;
 			cplxf d1 = (conjf(h0) * r1 - h1 * conjf(r0)) / nn;
 			if (m + 4 <= 480) {
@@ -2334,10 +2355,20 @@ DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_m
 	}
 	float llr[120];
 	uint8_t bits[40];
+	float energy = 0;
+	if (mode == MIB_SMOOTH)
+		for (int e = 0; e < 480; e++) energy += soft[e] * soft[e];
 	for (int seg = 0; seg < 4; seg++) {
 		srsran_sequence_state_gen_f(&st, 1.0f, seq, 480);       /* segment seg of the 1920 */
 		for (int i = 0; i < 120; i++) acc[i] = 0;
 		for (int e = 0; e < 480; e++) acc[e % 120] += soft[e] * seq[e];
+		if (mode == MIB_SMOOTH) {
+			/* Repeated bits add coherently (4x energy vs 1x for noise).
+			 * Require a margin above noise and reject silence before Viterbi. */
+			float combined = 0;
+			for (int i = 0; i < 120; i++) combined += acc[i] * acc[i];
+			if (!(combined > 1.25f * energy)) continue;
+		}
 		for (int i = 0; i < 120; i++) llr[wmap[i]] = acc[i];
 		(void)tb_viterbi(llr, 40, bits, tb, false, NULL);
 		unsigned crc = dl_crc16(bits, 24);
@@ -2364,6 +2395,24 @@ DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_m
 		}
 	}
 	return 0;
+}
+
+DL_COLD int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib)
+{
+	int ret = mib_decode_once(words, n, start, mib, MIB_NORMAL);
+#if CONFIG_LTE_PHY_ANY_CELL
+	/* SFBC-FSTD (36.211 6.3.4.3): pairs alternate between ports 0/2 and 1/3.
+	 * Preserve both legacy attempts; only retry with the later pilots on a miss. */
+	for (int mode = MIB_FSTD; !ret && mode <= MIB_SMOOTH; mode++) {
+		if (mode == MIB_SMOOTH && !mib_has_pilots(n, start)) break;
+		ret = mib_decode_once(words, n, start, mib, mode);
+		if (ret == 1 && (mib->ports != 4 || (mode == MIB_SMOOTH && mib->nprb < 0))) {
+			memset(mib, 0, sizeof(*mib));
+			ret = 0;
+		}
+	}
+#endif
+	return ret;
 }
 
 /* C-RNTI DCI 1A/2 and TM4 PDSCH: shares the static helpers above. */
