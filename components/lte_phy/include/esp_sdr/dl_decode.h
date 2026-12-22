@@ -118,6 +118,34 @@ int esp_sdr_rar_parse_with_backoff(const uint8_t *pdu, size_t len, struct esp_sd
 				   size_t capacity, unsigned *backoff_ms);
 struct esp_sdr_mib { int ok, nprb, phich_ext, phich_res, sfn, ports; };
 int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib);
+#if CONFIG_LTE_PHY_ANY_CELL
+enum {
+	ESP_SDR_MIB_COMB_MODES = 3,  /* 0: 1-port MRC, 1: 2-port SFBC, 2: 4-port SFBC-FSTD */
+	ESP_SDR_MIB_COMB_PHASES = 4, /* hypothesized initial (SFN mod 4) in 0..3 */
+};
+
+struct esp_sdr_mib_comb_slot {
+	float acc[120];
+	float raw_energy;
+	int32_t tti_id;
+	uint8_t nframes;
+	uint8_t seg_mask;
+};
+
+struct esp_sdr_mib_comb {
+	int pci;
+	int last_frame_idx;
+	uint8_t decoded_frames;
+	uint8_t wmap[120];
+	uint8_t scr[4][60]; /* bit-packed 4x480 PBCH scrambling */
+	struct esp_sdr_mib_comb_slot slot[ESP_SDR_MIB_COMB_MODES][ESP_SDR_MIB_COMB_PHASES];
+};
+
+/* Multi-frame PBCH/MIB soft combiner over 40 ms TTIs (normal CP, 1/2/4 ports, 6..100 PRB). */
+int esp_sdr_mib_comb_init(struct esp_sdr_mib_comb *comb, int pci);
+int esp_sdr_mib_comb_add(struct esp_sdr_mib_comb *comb, const uint32_t *words, int n, int start,
+			 int frame_idx, struct esp_sdr_mib *mib);
+#endif
 struct esp_sdr_sib1_cell {
 	int mcc, mnc, mnc_digits, nplmn, barred;
 	unsigned si_period_frames, si_window_ms, si_value_tag;

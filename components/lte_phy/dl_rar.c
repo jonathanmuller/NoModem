@@ -3,6 +3,7 @@
 // Written for this project except rm_isdummy, which follows srsRAN 4G's srsran_rm_turbo_rx (rm_turbo.c).
 // Onboard LTE downlink decoder: 16 MS/s captures resampled to 15.36 MS/s, CP removed, 1024-point FFTs.
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -2315,6 +2316,276 @@ DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_m
 	}
 	return 0;
 }
+
+#if CONFIG_LTE_PHY_ANY_CELL
+#define MIB_COMB_Z_MIN 8.4f
+
+/* Linear interpolation clamped to the 12 CRS pilots inside the central 6 PRBs (k = 264..335),
+ * avoiding out-of-band noise leakage on 6-PRB (1.4 MHz) cells while staying exact for wider cells. */
+static inline cplxf crs_interp_pbch(const cplxf h12[12], int shift, int k)
+{
+	int offset = k - (264 + shift);
+	if (offset <= 0) return h12[0];
+	int i = offset / 6;
+	if (i >= 11) return h12[11];
+	float a = (float)(offset - 6 * i) * (1.0f / 6.0f);
+	return CMPLXF(crealf(h12[i]) + (crealf(h12[i + 1]) - crealf(h12[i])) * a,
+		      cimagf(h12[i]) + (cimagf(h12[i + 1]) - cimagf(h12[i])) * a);
+}
+
+/* Re-encode the 40-bit CRC-passing PBCH block (rate-1/3 tail-biting K=7, 133/171/165) and return
+ * sum_{i=0..119} c_i * llr[i] where c_i = +1 for bit 0, -1 for bit 1 (matching tb_viterbi). */
+static float pbch_reencode_dot(const uint8_t bits[40], const float llr[120])
+{
+	unsigned st = 0;
+	for (int i = 34; i < 40; i++) st = (st >> 1) | ((unsigned)(bits[i] & 1U) << 5);
+	float dot = 0.0f;
+	for (int t = 0; t < 40; t++) {
+		unsigned reg = ((unsigned)(bits[t] & 1U) << 6) | st;
+		float c0 = parity7(reg & 0133U) ? -1.0f : 1.0f;
+		float c1 = parity7(reg & 0171U) ? -1.0f : 1.0f;
+		float c2 = parity7(reg & 0165U) ? -1.0f : 1.0f;
+		dot += c0 * llr[3 * t] + c1 * llr[3 * t + 1] + c2 * llr[3 * t + 2];
+		st = (reg >> 1) & 63U;
+	}
+	return dot;
+}
+
+DL_COLD int esp_sdr_mib_comb_init(struct esp_sdr_mib_comb *comb, int pci)
+{
+	if (!comb || pci < 0 || pci > 503) return -EINVAL;
+	memset(comb, 0, sizeof(*comb));
+	comb->pci = pci;
+	comb->last_frame_idx = -1;
+	int nw = 0;
+	for (int j = 0; j < 3; j++) {
+		for (int col = 0; col < 32; col++) {
+			for (int row = 0; row < 2; row++) {
+				int idx = row * 32 + CONV_PERM[col] - 24;
+				if (idx >= 0) comb->wmap[nw++] = (uint8_t)(3 * idx + j);
+			}
+		}
+	}
+	srsran_sequence_state_t st;
+	srsran_sequence_state_init(&st, (uint32_t)pci);
+	float tmp[64];
+	for (int seg = 0; seg < 4; seg++) {
+		for (int off = 0; off < 480; off += 60) {
+			srsran_sequence_state_gen_f(&st, 1.0f, tmp, 60);
+			for (int e = 0; e < 60; e++) {
+				if (tmp[e] < 0.0f) comb->scr[seg][(off + e) >> 3] |= (uint8_t)(1U << ((off + e) & 7));
+			}
+		}
+	}
+	for (int m = 0; m < ESP_SDR_MIB_COMB_MODES; m++) {
+		for (int s = 0; s < ESP_SDR_MIB_COMB_PHASES; s++) comb->slot[m][s].tti_id = INT32_MIN;
+	}
+	return 0;
+}
+
+static bool mib_comb_try_slot(struct esp_sdr_mib_comb *comb, int mode, int seg,
+			      const struct esp_sdr_mib_comb_slot *slot, uint64_t *tb,
+			      struct esp_sdr_mib *mib)
+{
+	static const unsigned mode_mask[ESP_SDR_MIB_COMB_MODES] = {0x0000U, 0xFFFFU, 0x5555U};
+	static const uint8_t mode_ports[ESP_SDR_MIB_COMB_MODES] = {1, 2, 4};
+	static const int bw[6] = {6, 15, 25, 50, 75, 100};
+
+	if (slot->nframes == 0 || !(slot->raw_energy > 0.0f) || !isfinite(slot->raw_energy)) return false;
+	float llr[120];
+	for (int i = 0; i < 120; i++) llr[comb->wmap[i]] = slot->acc[i];
+	uint8_t bits[40];
+	(void)tb_viterbi(llr, 40, bits, tb, false, NULL);
+	unsigned crc = dl_crc16(bits, 24);
+	unsigned rx = 0;
+	for (int i = 0; i < 16; i++) rx = (rx << 1) | bits[24 + i];
+	if ((crc ^ mode_mask[mode]) != rx) return false;
+
+	unsigned v = 0;
+	for (int i = 0; i < 24; i++) v = (v << 1) | bits[i];
+	int b3 = (int)(v >> 21) & 7;
+	if (b3 >= 6) return false;
+	const float z = pbch_reencode_dot(bits, llr) / sqrtf(slot->raw_energy);
+	if (!isfinite(z) || z < MIB_COMB_Z_MIN) return false;
+
+	mib->nprb = bw[b3];
+	mib->phich_ext = (int)(v >> 20) & 1;
+	mib->phich_res = (int)(v >> 18) & 3;
+	mib->sfn = (int)(((v >> 10) & 0xFFU) << 2) | seg;
+	mib->ports = mode_ports[mode];
+	mib->ok = 1;
+	comb->decoded_frames = slot->nframes;
+	return true;
+}
+
+int esp_sdr_mib_comb_add(struct esp_sdr_mib_comb *comb, const uint32_t *words, int n, int start,
+			 int frame_idx, struct esp_sdr_mib *mib)
+{
+	if (mib) memset(mib, 0, sizeof(*mib));
+	if (!comb || !words || n <= 0 || !mib || frame_idx < 0 || frame_idx > INT_MAX - 3 ||
+	    start < -6000 || start > 9000 || comb->pci != PCI)
+		return -EINVAL;
+	if (frame_idx < comb->last_frame_idx) return -EINVAL;
+	if (frame_idx == comb->last_frame_idx) return 0;
+
+	pusch_arena_reset();
+	cplxf *td = pusch_arena_alloc(sizeof(cplxf) * NFFT);
+	cplxf *ref = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	int *kp = pusch_arena_alloc(sizeof(int) * NCRS);
+	float *sb = pusch_arena_alloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8));
+	cplxf *pbch_re = pusch_arena_alloc(sizeof(cplxf) * 240);
+	int16_t *pbch_k = pusch_arena_alloc(sizeof(int16_t) * 240);
+	float *soft = pusch_arena_alloc(sizeof(float) * 480);
+	uint64_t *tb = pusch_arena_alloc(sizeof(uint64_t) * 3 * 40);
+	float (*seg_fold)[120] = pusch_arena_alloc(sizeof(float) * 4 * 120);
+	if (!td || !ref || !kp || !sb || !pbch_re || !pbch_k || !soft || !tb || !seg_fold) return -ENOMEM;
+	comb->last_frame_idx = frame_idx;
+	comb->decoded_frames = 0;
+
+	cplxf hp0[12], hp1[12], hp2[12], hp3[12];
+	int off0 = 0, off1 = 0, off2 = 0, off3 = 0;
+	const int vs3 = (PCI % 6) % 3;
+	int nre = 0;
+	float pbch_pow = 0.0f;
+
+	/* Single pass over symbols 7..10: extract central-6-PRB CRS (i = 44..55) and all 240 PBCH REs. */
+	for (int l = 7; l <= 10; l++) {
+		demod_symbol(words, n, start, l, td);
+		if (l == 7) {
+			crs_ref(1, 0, 0, ref, kp, sb);
+			off0 = kp[44] - 264;
+			for (int i = 0; i < 12; i++) hp0[i] = grid_at(td, kp[44 + i]) * conjf(ref[44 + i]);
+			crs_ref(1, 0, 1, ref, kp, sb);
+			off1 = kp[44] - 264;
+			for (int i = 0; i < 12; i++) hp1[i] = grid_at(td, kp[44 + i]) * conjf(ref[44 + i]);
+		} else if (l == 8) {
+			crs_ref(1, 1, 1, ref, kp, sb);
+			off2 = kp[44] - 264;
+			for (int i = 0; i < 12; i++) hp2[i] = grid_at(td, kp[44 + i]) * conjf(ref[44 + i]);
+			crs_ref(1, 1, 0, ref, kp, sb);
+			off3 = kp[44] - 264;
+			for (int i = 0; i < 12; i++) hp3[i] = grid_at(td, kp[44 + i]) * conjf(ref[44 + i]);
+		}
+		for (int k = 264; k < 336; k++) {
+			if ((l == 7 || l == 8) && (k % 3) == vs3) continue;
+			cplxf r = grid_at(td, k);
+			pbch_re[nre] = r;
+			pbch_k[nre] = (int16_t)k;
+			pbch_pow += crealf(r) * crealf(r) + cimagf(r) * cimagf(r);
+			nre++;
+		}
+	}
+	if (nre != 240) return -EIO;
+	const float mean_pow = pbch_pow * (1.0f / 240.0f);
+	if (!(mean_pow > 1e-12f) || !isfinite(mean_pow)) return 0;
+
+	/* Normalize by 1/sqrt(mean_pow) so matched-filter LLRs stay O(1) and noisy bursts self-weight down. */
+	const float inv_rms = 1.0f / sqrtf(mean_pow);
+	for (int i = 0; i < 240; i++) pbch_re[i] *= inv_rms;
+	for (int i = 0; i < 12; i++) {
+		hp0[i] *= inv_rms;
+		hp1[i] *= inv_rms;
+		hp2[i] *= inv_rms;
+		hp3[i] *= inv_rms;
+	}
+
+	bool decode_slot[ESP_SDR_MIB_COMB_MODES][ESP_SDR_MIB_COMB_PHASES] = {{false}};
+	for (int mode = 0; mode < ESP_SDR_MIB_COMB_MODES; mode++) {
+		float frame_e = 0.0f;
+		if (mode == 0) {
+			for (int i = 0; i < 240; i++) {
+				cplxf d = conjf(crs_interp_pbch(hp0, off0, pbch_k[i])) * pbch_re[i];
+				float dr = crealf(d), di = cimagf(d);
+				soft[2 * i] = dr;
+				soft[2 * i + 1] = di;
+				frame_e += dr * dr + di * di;
+			}
+		} else {
+			for (int p = 0; p < 120; p++) {
+				const int ka = pbch_k[2 * p], kb = pbch_k[2 * p + 1];
+				const cplxf r0 = pbch_re[2 * p], r1 = pbch_re[2 * p + 1];
+				cplxf h0, h1;
+				if (mode == 1) {
+					h0 = 0.5f * (crs_interp_pbch(hp0, off0, ka) + crs_interp_pbch(hp0, off0, kb));
+					h1 = 0.5f * (crs_interp_pbch(hp1, off1, ka) + crs_interp_pbch(hp1, off1, kb));
+				} else if ((p & 1) == 0) {
+					h0 = 0.5f * (crs_interp_pbch(hp0, off0, ka) + crs_interp_pbch(hp0, off0, kb));
+					h1 = 0.5f * (crs_interp_pbch(hp2, off2, ka) + crs_interp_pbch(hp2, off2, kb));
+				} else {
+					h0 = 0.5f * (crs_interp_pbch(hp1, off1, ka) + crs_interp_pbch(hp1, off1, kb));
+					h1 = 0.5f * (crs_interp_pbch(hp3, off3, ka) + crs_interp_pbch(hp3, off3, kb));
+				}
+				cplxf d0 = conjf(h0) * r0 + h1 * conjf(r1);
+				cplxf d1 = conjf(h0) * r1 - h1 * conjf(r0);
+				float s0 = crealf(d0), s1 = cimagf(d0), s2 = crealf(d1), s3 = cimagf(d1);
+				soft[4 * p + 0] = s0;
+				soft[4 * p + 1] = s1;
+				soft[4 * p + 2] = s2;
+				soft[4 * p + 3] = s3;
+				frame_e += s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3;
+			}
+		}
+		if (!(frame_e > 0.0f) || !isfinite(frame_e)) continue;
+
+		for (int seg = 0; seg < 4; seg++) {
+			const uint8_t *sc = comb->scr[seg];
+			for (int i = 0; i < 120; i++) seg_fold[seg][i] = 0.0f;
+			for (int rep = 0; rep < 4; rep++) {
+				const int base = rep * 120;
+				for (int i = 0; i < 120; i++) {
+					const int e = base + i;
+					const float v = soft[e];
+					seg_fold[seg][i] += (sc[e >> 3] & (1U << (e & 7))) ? -v : v;
+				}
+			}
+		}
+
+		for (int s = 0; s < ESP_SDR_MIB_COMB_PHASES; s++) {
+			const int a = frame_idx + s;
+			const int32_t tti_id = (int32_t)(a >> 2);
+			const int seg = a & 3;
+			struct esp_sdr_mib_comb_slot *sl = &comb->slot[mode][s];
+			if (sl->tti_id != tti_id) {
+				memset(sl->acc, 0, sizeof(sl->acc));
+				sl->raw_energy = 0.0f;
+				sl->tti_id = tti_id;
+				sl->nframes = 0;
+				sl->seg_mask = 0;
+			}
+			const uint8_t bit = (uint8_t)(1U << seg);
+			if (!(sl->seg_mask & bit)) {
+				for (int i = 0; i < 120; i++) sl->acc[i] += seg_fold[seg][i];
+				sl->raw_energy += frame_e;
+				sl->seg_mask |= bit;
+				sl->nframes++;
+			}
+			if (sl->nframes >= 3 || (sl->nframes == 2 && seg == 3)) {
+				decode_slot[mode][s] = true;
+			} else {
+				float acc_e = 0.0f;
+				for (int i = 0; i < 120; i++) acc_e += sl->acc[i] * sl->acc[i];
+				const float thresh = sl->nframes >= 2 ? 1.40f : 1.25f;
+				if (acc_e > thresh * sl->raw_energy) decode_slot[mode][s] = true;
+			}
+		}
+	}
+
+	/* Prefer most combined frames first (4 -> 1), mode order 2p -> 4p -> 1p. */
+	static const int mode_order[ESP_SDR_MIB_COMB_MODES] = {1, 2, 0};
+	for (int nf = 4; nf >= 1; nf--) {
+		for (int mi = 0; mi < ESP_SDR_MIB_COMB_MODES; mi++) {
+			const int mode = mode_order[mi];
+			for (int s = 0; s < ESP_SDR_MIB_COMB_PHASES; s++) {
+				if (!decode_slot[mode][s]) continue;
+				const struct esp_sdr_mib_comb_slot *sl = &comb->slot[mode][s];
+				if (sl->nframes != nf) continue;
+				if (mib_comb_try_slot(comb, mode, (frame_idx + s) & 3, sl, tb, mib)) return 1;
+			}
+		}
+	}
+	return 0;
+}
+#endif
 
 /* C-RNTI DCI 1A/2 and TM4 PDSCH: shares the static helpers above. */
 #define DL_RAR_INTERNAL 1

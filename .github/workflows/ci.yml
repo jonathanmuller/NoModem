@@ -37,3 +37,15 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Imain tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
           "$RUNNER_TEMP/candidates"
+      - name: "lte_phy: multi-frame PBCH soft combiner"
+        run: |
+          mkdir -p "$RUNNER_TEMP/mib_stub"
+          printf '#define CONFIG_LTE_PHY_ANY_CELL 1\n' > "$RUNNER_TEMP/mib_stub/sdkconfig.h"
+          printf '#include "sdkconfig.h"\n#include <stdint.h>\nuint32_t sdr_cycles32(void);\n#define ROUND_UP(v,a) (((v)+(a)-1)&~((a)-1))\n' > "$RUNNER_TEMP/mib_stub/sdr_os.h"
+          cc -std=gnu11 -O2 -Wall -Wextra -fno-strict-aliasing \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -I"$RUNNER_TEMP/mib_stub" -Icomponents/lte_phy -Icomponents/lte_phy/include \
+            -Icomponents/esp_sdr/include -Icomponents/sdr_os/include -Ithird_party/srsran/include \
+            components/lte_phy/tests/mib_comb_test.c components/lte_phy/sequence.c components/lte_phy/dl_rar.c \
+            -lm -o "$RUNNER_TEMP/mib_comb_test"
+          "$RUNNER_TEMP/mib_comb_test"

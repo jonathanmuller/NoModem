@@ -142,9 +142,8 @@ static int pss_round(int shifts, struct cell *found, int max)
 	return n;
 }
 
-/* A capture holding the subframe that starts at cycle `expected` (from 20 us before, as phy10's capture_si); *start:
- * its start on the decoder's grid. */
-static int capture_sf(uint64_t expected, struct esp_sdr_rx_burst *b, int *start)
+/* Capture a burst starting 20 us before cycle `expected`; *nominal: subframe start on the 15.36 MS/s grid. */
+static int capture_sf_raw(uint64_t expected, struct esp_sdr_rx_burst *b, int *nominal)
 {
 	const uint64_t at = expected - 20U * 240U;
 	const int64_t wait_us = ((int64_t)at - (int64_t)sdr_cycles64()) / 240;
@@ -152,10 +151,18 @@ static int capture_sf(uint64_t expected, struct esp_sdr_rx_burst *b, int *start)
 	if (sdr_cycles64() >= at) return -ETIME;
 	uint64_t observed;
 	const int rc = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, burst_n, b, at, 5000, &observed);
-	if (rc == 0) {
-		const int nominal = (int)lround(((double)((int64_t)expected - (int64_t)observed) - 2100.0) / cyc_per_dl);
-		*start = esp_sdr_dl_refine_cp(b->words, (int)b->count, nominal);
-	}
+	if (rc == 0)
+		*nominal = (int)lround(((double)((int64_t)expected - (int64_t)observed) - 2100.0) / cyc_per_dl);
+	return rc;
+}
+
+/* A capture holding the subframe that starts at cycle `expected` (from 20 us before, as phy10's capture_si); *start:
+ * its start on the decoder's grid. */
+static int capture_sf(uint64_t expected, struct esp_sdr_rx_burst *b, int *start)
+{
+	int nominal;
+	const int rc = capture_sf_raw(expected, b, &nominal);
+	if (rc == 0) *start = esp_sdr_dl_refine_cp(b->words, (int)b->count, nominal);
 	return rc;
 }
 
@@ -168,18 +175,85 @@ static uint64_t next_sf(uint64_t frame_start, unsigned period, unsigned phase)
 	return frame_start + k * cyc_ms;
 }
 
+/* Fallback when single-frame esp_sdr_mib_decode() misses: soft-combine PBCH across consecutive
+ * 10 ms frames (up to 10 frames = two 40 ms TTIs with 2 spare frames for capture drops). */
+static int read_mib_comb(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_burst *b,
+			 int drift, bool have_drift, float *cfo, bool *precise)
+{
+	*precise = false;
+	struct esp_sdr_mib_comb *comb = malloc(sizeof(*comb));
+	if (!comb) return -ENOMEM;
+	int ret = esp_sdr_mib_comb_init(comb, c->pci);
+	if (ret != 0) {
+		free(comb);
+		return ret;
+	}
+	const uint64_t epoch = next_sf(*frame_start, 10, 0);
+	int tries = 0;
+	for (int frame_idx = 0; frame_idx < 10; frame_idx++) {
+		const uint64_t at = epoch + (uint64_t)frame_idx * 10U * cyc_ms;
+		int nominal;
+		if (capture_sf_raw(at, b, &nominal) != 0) continue;
+		bool locked = false;
+		const int start = esp_sdr_dl_refine_cp_status(b->words, (int)b->count, nominal + drift,
+							      have_drift ? 64 : 512, false, &locked);
+		if (locked) {
+			drift = start - nominal;
+			have_drift = true;
+		}
+		tries++;
+		esp_sdr_dl_set_cfo(0.0f);
+		struct esp_sdr_mib mib;
+		const int mrc = esp_sdr_mib_comb_add(comb, b->words, (int)b->count, start, frame_idx, &mib);
+		if (mrc < 0) {
+			ret = mrc;
+			break;
+		}
+		if (mrc != 1) continue;
+		int fst = 0, sf = -1;
+		float coh = 0.0f;
+		*precise = esp_sdr_dl_sync(b->words, (int)b->count, &fst, &sf, &coh, NULL) == 0 && sf == 0 &&
+			   coh >= 0.8f && abs(fst - start) < 40;
+		if (!*precise) esp_sdr_dl_set_cfo(0.0f);
+		if (scan_diag)
+			P("diag   MIB comb: decoded at frame %d (%u combined, %d captures, start %d), sync %s (sf %d coherence %.2f), cfo %+.0f Hz\n",
+			  frame_idx, (unsigned)comb->decoded_frames, tries, start, *precise ? "precise" : "not used",
+			  sf, coh, esp_sdr_dl_get_cfo());
+		*frame_start = at;
+		*cfo = esp_sdr_dl_get_cfo();
+		c->nprb = mib.nprb;
+		c->ports = mib.ports;
+		c->sfn = mib.sfn;
+		ret = (mib.nprb == 50 && mib.ports == 2 &&
+		       esp_sdr_cell_regs_build(c->pci, mib.phich_res, mib.phich_ext) != 0)
+			      ? -EINVAL
+			      : 1;
+		break;
+	}
+	if (ret == 0 && scan_diag) P("diag   MIB comb: missed (%d captures)\n", tries);
+	free(comb);
+	return ret;
+}
+
 /* Subframe 0 of the cell: the MIB, and the offset left (*cfo) when the CRS sync is sure of it (*precise: 50 PRB of
  * CRS, coherence >= 0.8 as phy10's read_mib; else the PSS's estimate stands). 1, 0 (none), or -errno. */
 static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_burst *b, float *cfo, bool *precise)
 {
+	int drift = 0;
+	bool have_drift = false;
 	for (int attempt = 0; attempt < 6; attempt++) {
-		int start, fst, sf;
+		int nominal, fst, sf;
 		float coh;
 		const uint64_t at = next_sf(*frame_start, 10, 0);
-		if (capture_sf(at, b, &start) != 0) continue;
+		if (capture_sf_raw(at, b, &nominal) != 0) continue;
+		int start = esp_sdr_dl_refine_cp(b->words, (int)b->count, nominal);
 		esp_sdr_dl_set_cfo(0.0f);
-		*precise = esp_sdr_dl_sync(b->words, (int)b->count, &fst, &sf, &coh, NULL) == 0 && sf == 0 &&
-			   coh >= 0.8f && abs(fst - start) < 40;
+		const int src = esp_sdr_dl_sync(b->words, (int)b->count, &fst, &sf, &coh, NULL);
+		if (src == 0 && sf == 0 && coh >= 0.35f && abs(fst - nominal) <= 600) {
+			drift = fst - nominal;
+			have_drift = true;
+		}
+		*precise = src == 0 && sf == 0 && coh >= 0.8f && abs(fst - start) < 40;
 		if (*precise) start = fst;
 		else esp_sdr_dl_set_cfo(0.0f);
 		struct esp_sdr_mib mib;
@@ -197,7 +271,7 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 			return -EINVAL;
 		return 1;
 	}
-	return 0;
+	return read_mib_comb(c, frame_start, b, drift, have_drift, cfo, precise);
 }
 
 /* SIB1: subframe 5 of even frames. */
