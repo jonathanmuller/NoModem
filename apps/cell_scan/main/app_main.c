@@ -170,7 +170,8 @@ static void scan_task(void *arg)
 	int rc = pusch_arena_init();
 	if (rc == 0) rc = esp_sdr_set_freq_corr_ppb(ppb);
 	if (rc == 0) rc = esp_sdr_init();
-	if (rc == 0) rc = esp_sdr_rx_set_lpf(0);
+	/* About 21 MHz wide: a 20 MHz cell passes. At 0 (69 MHz) carriers 16 and 32 MHz away fold onto the PBCH. */
+	if (rc == 0) rc = esp_sdr_rx_set_lpf(32);
 	if (rc == 0) rc = esp_sdr_rx_set_gain(40);
 	if (rc == 0) rc = scan_init();
 	g_start_rc = rc;
