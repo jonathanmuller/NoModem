@@ -15,10 +15,20 @@
 #include "lte20_priv.h"
 
 /* Analog low-pass codes (0 widest): 40 MS/s captures, and 16 MS/s sync captures (centre 10 MHz). */
-enum { lpf_wide = 16, lpf_sync = 48 };
+enum { lpf_wide = 16, lpf_sync = 0 };
+
+extern int32_t esp_sdr_fofs_khz;
+
+void lte20_set_fofs(uint32_t khz)
+{
+	const uint32_t mhz = (khz + 500U) / 1000U;
+
+	esp_sdr_fofs_khz = (int32_t)khz - (int32_t)mhz * 1000;
+}
 
 int lte20_rx_tune(void)
 {
+	lte20_set_fofs(LTE20_DL_KHZ);
 	const int ret = esp_sdr_set_freq(LTE20_DL_MHZ);
 
 	if (ret != 0 && ret != -ERANGE) return ret;
@@ -49,24 +59,27 @@ int lte20_rx_sync(struct lte20_cell *cell)
 	int ret;
 
 	memset(cell, 0, sizeof(*cell));
-	esp_sdr_dl_set_pci(LTE20_PCI);
+	esp_sdr_dl_set_pci(lte20_cell_pci());
+#if CONFIG_LTE_PHY_ANY_CELL
+	esp_sdr_dl_set_ports(lte20_cell_ports());
+#endif
 	esp_sdr_dl_set_cfo(0.0f);
 	(void)esp_sdr_rx_set_lpf(lpf_sync);
-	for (unsigned attempt = 0; attempt < 6 && anchor == 0U; attempt++) {
+	for (unsigned attempt = 0; attempt < 16 && anchor == 0U; attempt++) {
 		int start, sf;
 		float coherence;
 
 		ret = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, ESP_SDR_SAMPLES_MAX, &burst, 0, 0, &observed);
 		if (ret != 0) goto out;
 		if (esp_sdr_dl_sync(burst.words, (int)burst.count, &start, &sf, &coherence, NULL) == 0 &&
-		    coherence >= 0.6f && fabsf(esp_sdr_dl_get_cfo()) <= 2500.0f) {
-			anchor = observed + (uint64_t)llround(start * cycles_per_sample) - (uint64_t)sf * LTE20_SF_CYCLES;
+		    coherence >= 0.4f && fabsf(esp_sdr_dl_get_cfo()) <= 2500.0f) {
+			anchor = observed + 2100U + (uint64_t)llround(start * cycles_per_sample) - (uint64_t)sf * LTE20_SF_CYCLES;
 		}
 	}
 	ret = -ENOMSG;
 	if (anchor == 0U) goto out;
 	cell->cfo_hz = esp_sdr_dl_get_cfo();
-	for (unsigned attempt = 0; attempt < 8; attempt++) {
+	for (unsigned attempt = 0; attempt < 12; attempt++) {
 		const uint64_t earliest = sdr_cycles64() + 2U * LTE20_SF_CYCLES;
 		const uint64_t frames = (earliest - anchor + 10U * LTE20_SF_CYCLES - 1U) / (10U * LTE20_SF_CYCLES);
 		const uint64_t expected = anchor + frames * 10U * LTE20_SF_CYCLES;
@@ -80,10 +93,27 @@ int lte20_rx_sync(struct lte20_cell *cell)
 			continue;
 		}
 		const int nominal = (int)lround(((int64_t)expected - (int64_t)observed - 2100) / cycles_per_sample);
-		const int start = esp_sdr_dl_refine_cp(burst.words, (int)burst.count, nominal);
-
-		if (esp_sdr_mib_decode(burst.words, (int)burst.count, start, &mib) != 1) continue;
+		/* 4-port cells: refine the CP from the CRS sync of the capture, as the scanner does. */
+		int fst = 0, cap_sf = -1;
+		float coh = 0;
+		esp_sdr_dl_set_cfo(0.0f);
+		const bool synced = esp_sdr_dl_sync(burst.words, (int)burst.count, &fst, &cap_sf, &coh, NULL) == 0;
+		const bool crs_sf0 = synced && cap_sf == 0 && coh >= 0.4f && fst >= 0;
+		int start = crs_sf0 ? esp_sdr_dl_refine_cp_status(burst.words, (int)burst.count, fst, 400, false, NULL)
+				    : esp_sdr_dl_refine_cp(burst.words, (int)burst.count, nominal);
+		int mrc = esp_sdr_mib_decode(burst.words, (int)burst.count, start, &mib);
+		if (mrc != 1 && crs_sf0) {
+			esp_sdr_dl_set_cfo(0.0f);
+			mrc = esp_sdr_mib_decode(burst.words, (int)burst.count, nominal, &mib);
+			if (mrc == 1) start = nominal;
+		}
+		if (mrc != 1) continue;
+#if CONFIG_LTE_PHY_ANY_CELL
+		if (mib.nprb != lte20_cell_prbs() || mib.ports != lte20_cell_ports() ||
+		    mib.phich_ext != LTE20_PHICH_EXT || mib.phich_res != LTE20_PHICH_RES) {
+#else
 		if (mib.nprb != LTE20_NPRB || mib.ports != 2 || mib.phich_ext || mib.phich_res != 2) {
+#endif
 			ret = -ENOTSUP;
 			goto out;
 		}
@@ -98,6 +128,7 @@ int lte20_rx_sync(struct lte20_cell *cell)
 		break;
 	}
 out:
+	esp_sdr_dl_set_cfo(cell->cfo_hz);
 	(void)esp_sdr_rx_set_lpf(lpf_wide);
 	return ret;
 }

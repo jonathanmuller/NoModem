@@ -40,6 +40,12 @@ static unsigned rev_bits(unsigned v, unsigned bits)
 void *l20_alloc(size_t n)
 {
 #if CONFIG_LTE_PHY_ANY_CELL && CONFIG_SPIRAM
+	/* FFT/resample buffers stay in internal RAM (PSRAM is much slower for the per-symbol hot path); the large
+	 * turbo workspace goes to PSRAM when internal RAM is short. */
+	if (n <= 16384U) {
+		void *p = heap_caps_aligned_alloc(16, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+		if (p != NULL) return p;
+	}
 	void *p = heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
 	if (p != NULL) return p;

@@ -275,6 +275,18 @@ enum s3_lte_srb1_rx_kind {
 	S3_LTE_SRB1_RX_STATUS = 2,	/* STATUS PDU for our uplink. */
 };
 
+/* Why an AMD PDU returned 0 delivered SDUs, for ev39/ev40 diagnostics. */
+enum s3_lte_srb1_rlc_reason {
+	S3_LTE_SRB1_RLC_DELIVERED = 0,
+	S3_LTE_SRB1_RLC_DUP = 1,		/* Duplicate / out of window / held slot already used. */
+	S3_LTE_SRB1_RLC_FUTURE_SEGMENT = 2,	/* Segment of an SN beyond VR(R): dropped. */
+	S3_LTE_SRB1_RLC_HELD = 3,		/* Whole SN beyond VR(R): held for a gap. */
+	S3_LTE_SRB1_RLC_GAP = 4,		/* SO past seg_so or no new bytes at VR(R). */
+	S3_LTE_SRB1_RLC_PARTIAL = 5,		/* Accepted partial SDU / no delivery yet. */
+	S3_LTE_SRB1_RLC_ERROR = 6,		/* Parse or internal error. */
+	S3_LTE_SRB1_RLC_RESERVED = 7,
+};
+
 /* What one MAC PDU did, for logs. Never holds message content. */
 struct s3_lte_srb1_rx_result {
 	uint8_t kind;		/* enum s3_lte_srb1_rx_kind */
@@ -283,6 +295,10 @@ struct s3_lte_srb1_rx_result {
 	uint8_t nacks;		/* STATUS NACK count. */
 	int16_t nack_sn;	/* STATUS: its first NACK_SN, -1 none. */
 	int8_t ta;		/* Timing advance command, -1 if absent. */
+	/* AMD PDU receive detail for ev39/ev40 (kind == DATA). */
+	uint16_t rlc_sn, rlc_vr, rlc_so, rlc_seg_so, rlc_held;
+	uint8_t rlc_fi, rlc_reason;	/* rlc_reason: enum s3_lte_srb1_rlc_reason */
+	bool rlc_segment, rlc_lsf, rlc_poll;
 };
 
 /* Demux one DL-SCH MAC PDU and run its SRB1 SDU through RLC; PDCP PDUs are queued in rx.

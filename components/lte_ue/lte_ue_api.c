@@ -33,7 +33,7 @@ int32_t lte_ue_board_xtal_ppb(int32_t fallback)
 void esp_sdr_seq_pregen(void);
 
 /* The cell of this build, the only one (menuconfig "LTE cell and board"). */
-enum { lab_dl_khz = cell_dl_mhz * 1000, lab_pci = ESP_SDR_DL_PCI, lab_bandwidth_mhz = 10 };
+enum { lab_dl_khz = cell_dl_mhz * 1000, lab_pci = CONFIG_LTE_CELL_PCI, lab_bandwidth_mhz = 10 };
 
 static const struct rach_options lte_ue_tuning_default = {
 	.rapid = LTE_PRACH_RAPID_DEFAULT, .prach_rb = -1,

@@ -13,7 +13,7 @@ uint16_t cell_pdcch_nregs[3];
 int cell_regs_pci = -1;
 
 int cell_regs_make(int pci, int phich_res, bool phich_ext, int ports, int nprb, uint16_t *out, int max,
-		   uint16_t nout[3])
+		   uint16_t nout[3], uint16_t (*phich_out)[3], int *phich_groups)
 {
 	static const uint8_t perm[32] = {1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31,
 					 0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30};
@@ -55,9 +55,12 @@ int cell_regs_make(int pci, int phich_res, bool phich_ext, int ports, int nprb, 
 	for (int m = 0; m < groups; m++) {
 		for (int i = 0; i < 3; i++) {
 			const int l = phich_ext ? i : 0, nl = count[l];
-			used[list[l][(pci * nl / count[0] + m + i * nl / 3) % nl]] = true;
+			const int r = list[l][(pci * nl / count[0] + m + i * nl / 3) % nl];
+			used[r] = true;
+			if (phich_out && m < 25) phich_out[m][i] = reg[r];
 		}
 	}
+	if (phich_groups) *phich_groups = groups;
 	/* PDCCH per CFI: the free REGs of its symbols, through the 32-column interleaver, turned by the PCI. */
 	for (int cfi = 1; cfi <= 3; cfi++) {
 		int m = 0;
@@ -83,7 +86,7 @@ int cell_regs_make(int pci, int phich_res, bool phich_ext, int ports, int nprb, 
 
 int esp_sdr_cell_regs_build(int pci, int phich_res, bool phich_ext, int ports)
 {
-	if (cell_regs_make(pci, phich_res, phich_ext, ports, 50, cell_pdcch_regs[0], CELL_REGS_MAX, cell_pdcch_nregs))
+	if (cell_regs_make(pci, phich_res, phich_ext, ports, 50, cell_pdcch_regs[0], CELL_REGS_MAX, cell_pdcch_nregs, NULL, NULL))
 		return -1;
 	cell_regs_pci = pci;
 	return 0;

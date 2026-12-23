@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "s3_lte_attach.h"
 #include "s3_lte_dl.h"
+#include "s3_lte_nas.h"
 
 #include <errno.h>
 #include <string.h>
@@ -15,6 +16,9 @@ int s3_lte_attach_setup_complete(const struct s3_lte_attach_request *request,
 	}
 
 	enum { pdn_header = 4, pdn_at = 21 };
+	const char *apn = request->apn ? request->apn : "";
+	if (!s3_lte_nas_apn_valid(apn)) return -EINVAL;
+	const bool has_apn = apn[0] != '\0';
 	/* PCO (TS 24.008 10.5.6.3): PPP config protocol, DNS server IPv4 request. */
 	static const uint8_t pco_dns[] = {0x27, 4, 0x80, 0x00, 0x0d, 0x00};
 	uint8_t nas[pdn_at + sizeof(pco_dns)] = {
@@ -25,7 +29,9 @@ int s3_lte_attach_setup_complete(const struct s3_lte_attach_request *request,
 		0x02, 0x01, 0xd0, 0x11, 0xd1, /* Initial IPv4 PDN with protected ESM info. */
 	};
 	size_t size = pdn_at + 1;
-	if (request->pdn_pco) {
+	/* An APN travels in the ESM Information Response, so a configured APN needs the ESM information transfer
+	 * flag; the DNS PCO then goes in that response too. Without one the DNS PCO fits in the PDN request. */
+	if (request->pdn_pco && !has_apn) {
 		/* No ESM information transfer flag: the DNS request goes in the PDN request. */
 		memcpy(nas + pdn_at, pco_dns, sizeof(pco_dns));
 		nas[pdn_at - pdn_header - 1] = pdn_header + sizeof(pco_dns);
@@ -357,10 +363,19 @@ void s3_lte_rlc_retx_status(struct s3_lte_rlc_retx *r, const struct s3_lte_rlc_s
 	}
 }
 
-/* Owed under its SN: flushed by a knock, or a guessed copy with no credit. */
+/* A PHICH-NACKed data TB whose RLC PDU must be re-offered under a new TB/NDI (same process or any other
+ * usable one). maxHARQ-Tx exhaustion releases the deferral so a pending STATUS is not starved forever. */
+static bool srb1_phich_owed(const struct s3_lte_srb1_tb *block)
+{
+	return block->transmissions && block->transmissions < S3_LTE_SRB1_MAX_HARQ_TX && block->phich_nack &&
+	       !block->acknowledged && !block->control && !block->pad;
+}
+
+/* Owed under its SN: flushed by a knock, a guessed copy with no credit, or a PHICH-NACKed data TB. */
 static bool srb1_owed(const struct s3_lte_srb1_tb *block)
 {
-	return block->ndi == S3_LTE_SRB1_NDI_FLUSHED || (block->owed && !block->acknowledged);
+	return block->ndi == S3_LTE_SRB1_NDI_FLUSHED ||
+	       ((block->owed || srb1_phich_owed(block)) && !block->acknowledged);
 }
 
 static int srb1_flushed(const struct s3_lte_srb1_tx *tx, unsigned skip)
@@ -379,9 +394,30 @@ static int srb1_empty(const struct s3_lte_srb1_tx *tx, unsigned skip)
 	return -1;
 }
 
+/* A TB whose PHICH read NACK is known not to have reached the eNB: its RLC PDU must be re-offered under
+ * the next new TB/NDI before a normal STATUS can go, or the data is lost when the control block overwrites
+ * that HARQ process (verify44 attempt40; verify45 attempt56 SN5 NACKed on process 2 with only same-NDI
+ * changed-shape grants after). A block exhausted at maxHARQ-Tx no longer defers the STATUS. */
+static bool srb1_phich_nack(const struct s3_lte_srb1_tx *tx)
+{
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		if (srb1_phich_owed(&tx->harq[i])) return true;
+	}
+	return false;
+}
+
 static bool control_deferred(const struct s3_lte_srb1_tx *tx)
 {
-	return tx->control_pending && tx->control_last &&
+	if (!tx->control_pending) return false;
+	/* A queued STATUS waits behind unsent new data / queued RLC resends, but once all NAS data is submitted
+	 * it must not be starved by unacknowledged HARQ blocks: re-offering the same RLC PDU under a new NDI
+	 * replaces the acknowledged block with another unacknowledged copy forever. Let the STATUS go; the
+	 * grant's NDI toggle still confirms the old data block in ul_commit_grant(). A PHICH-NACKed block is
+	 * the exception: it was not received, so it must be re-offered first. */
+	if (!tx->control_last && !tx->tail_again)
+		return tx->submitted < tx->length || (tx->retx && tx->retx->armed && tx->retx->queued) ||
+		       srb1_phich_nack(tx);
+	return tx->control_last &&
 	       (tx->submitted < tx->length || srb1_flushed(tx, S3_LTE_FDD_UL_HARQ_PROCESSES) >= 0 ||
 		(tx->retx && tx->retx->armed && tx->retx->queued));
 }
@@ -411,8 +447,9 @@ int s3_lte_srb1_prepare(const struct s3_lte_srb1_tx *tx, unsigned process, unsig
 	} else if (dci_rv == S3_LTE_SRB1_RV_NONADAPTIVE) {
 		return -EINVAL; /* A nonadaptive transmission needs a stored block. */
 	} else if (previous->transmissions && !previous->acknowledged && !previous->control &&
-		   !status_first) {
-		/* A new TB: re-offer the unconfirmed RLC PDU under its original SN so RLC can deduplicate it. */
+		   !status_first && !control) {
+		/* A new TB: re-offer the unconfirmed RLC PDU under its original SN so RLC can deduplicate it.
+		 * A pending normal STATUS takes precedence once all NAS data is submitted. */
 		*block = (struct s3_lte_srb1_tb){
 			.offset = previous->offset, .sequence = previous->sequence,
 			.size = size, .bytes = previous->bytes, .ndi = ndi,
@@ -456,7 +493,9 @@ int s3_lte_srb1_prepare(const struct s3_lte_srb1_tx *tx, unsigned process, unsig
 		};
 		size_t remaining = tx->length - tx->submitted;
 		size_t header = implicit_header + am_header;
-		const size_t tail = deferred ? tx->control_size : 0;	/* The tail STATUS owed */
+		/* Only the resume's tail STATUS (control_last) is owed with this block; a deferred normal STATUS
+		 * waits for the next grant after the data and must not force a BSR onto a padded block. */
+		const size_t tail = deferred && tx->control_last ? tx->control_size : 0;
 		if (tx->report_buffer && size > header + short_bsr_size && (size - header < remaining || tail)) {
 			size_t sent = size - header - short_bsr_size;
 			block->buffer_status = short_bsr(tx->logical_channel_group,
@@ -475,6 +514,28 @@ int s3_lte_srb1_prepare(const struct s3_lte_srb1_tx *tx, unsigned process, unsig
 	int used = srb1_segment(&segment, mac, size, block->bytes, block->buffer_status, tx_lcid(tx));
 	if (used >= 0) block->bytes = used;
 	return used;
+}
+
+bool s3_lte_srb1_replacement_blocked(const struct s3_lte_srb1_tx *tx, unsigned process,
+				     const struct s3_lte_srb1_tb *block)
+{
+	const struct s3_lte_srb1_tb *old = &tx->harq[process];
+
+	return (block->control || block->pad) && old->transmissions && !old->control && !old->pad &&
+	       !old->confirmed;
+}
+
+int s3_lte_srb1_prepare_match(const struct s3_lte_srb1_tx *tx, unsigned process, unsigned ndi,
+			      int dci_rv, bool allow_toggle, unsigned staged_ndi,
+			      uint8_t *mac, size_t size, struct s3_lte_srb1_tb *block)
+{
+	int n = s3_lte_srb1_prepare(tx, process, ndi, dci_rv, mac, size, block);
+
+	if (n == -EMSGSIZE && allow_toggle && staged_ndi != ndi) {
+		n = s3_lte_srb1_prepare(tx, process, staged_ndi, dci_rv, mac, size, block);
+		if (n >= 0 && s3_lte_srb1_replacement_blocked(tx, process, block)) return -EMSGSIZE;
+	}
+	return n;
 }
 
 uint16_t s3_lte_srb1_pending(const struct s3_lte_srb1_tx *tx, uint8_t *bsr)
@@ -594,7 +655,10 @@ void s3_lte_srb1_transmitted(struct s3_lte_srb1_tx *tx, unsigned process,
 			tx->harq[empty].ndi = S3_LTE_SRB1_NDI_FLUSHED;	/* not in that process's HARQ */
 		}
 	}
-	tx->harq[process] = *block;
+	struct s3_lte_srb1_tb stored = *block;
+
+	stored.phich_nack = false; /* a new PUSCH awaits its own PHICH result */
+	tx->harq[process] = stored;
 	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES && block->transmissions == 1 && !block->control; i++) {
 		struct s3_lte_srb1_tb *old = &tx->harq[i];
 		if (srb1_owed(old) && old->sequence == block->sequence &&
@@ -607,6 +671,7 @@ void s3_lte_srb1_feedback(struct s3_lte_srb1_tx *tx, unsigned process, int ack)
 	struct s3_lte_srb1_tb *block = &tx->harq[process];
 	if (ack == 1 && block->transmissions && !block->acknowledged) {
 		block->acknowledged = true;
+		block->phich_nack = false;
 		tx->acknowledged += block->bytes;
 		if (block->buffer_status) tx->report_buffer = false;
 		retx_acked(tx, block, 1);
@@ -630,6 +695,9 @@ int s3_lte_srb1_grant(struct s3_lte_srb1_tx *tx, unsigned process, unsigned ndi)
 		return 0;
 	}
 	block->acknowledged = false;
+	/* A same-NDI DCI after a PHICH ACK withdraws the tentative credit; keep the data PDU owed so a
+	 * later new-NDI grant on any process can re-offer its original SN/offset/bytes (verify50 att58 SN6). */
+	if (!block->control && !block->pad && block->bytes) block->owed = true;
 	tx->acknowledged -= block->bytes;
 	retx_acked(tx, block, -1);
 	if (block->buffer_status) tx->report_buffer = true;
@@ -642,7 +710,11 @@ int s3_lte_srb1_queue(struct s3_lte_srb1_tx *tx, const uint8_t *pdcp, size_t len
 	if (tx->submitted < tx->length) return -EBUSY;
 	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
 		const struct s3_lte_srb1_tb *block = &tx->harq[i];
+		/* A normal RLC STATUS is regenerated from the receive window if still needed; an unacknowledged
+		 * status block must not block the next NAS reply (the SRB1 control block a.tx). The DRB tail
+		 * STATUS (control_last/tail_again) keeps its strict ordering. */
 		if (block->transmissions && !block->acknowledged &&
+		    !(block->control && !block->phr && !tx->control_last && !tx->tail_again) &&
 		    block->transmissions < S3_LTE_SRB1_MAX_HARQ_TX) return -EBUSY;
 	}
 	tx->pdcp = pdcp;
@@ -778,6 +850,16 @@ int s3_lte_srb1_delivered(struct s3_lte_srb1_tx *tx)
 	}
 	tx->acknowledged = tx->confirmed = tx->submitted;
 	return 0;
+}
+
+bool s3_lte_srb1_ack_pending(const struct s3_lte_srb1_tx *tx)
+{
+	if (!tx) return false;
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		const struct s3_lte_srb1_tb *b = &tx->harq[i];
+		if (b->transmissions && !b->acknowledged && !b->control && !b->pad) return true;
+	}
+	return false;
 }
 
 int s3_lte_srb1_control(struct s3_lte_srb1_tx *tx, const uint8_t *pdu, size_t size)

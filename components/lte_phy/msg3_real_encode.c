@@ -97,14 +97,44 @@ static struct pusch_dmrs_rec pusch_dmrs;
 /* Pilot cache: the last (group, width) base sequence, n_PN of the last (PCI, slot), and dst's key; keys stored
  * inverted so a zeroed cache holds none. */
 struct pusch_dmrs_cache {
-  uint32_t base_nkey, prs_nkey, last_nkey;
+  bool base_valid, prs_valid;
+  uint16_t base_pci, prs_pci;
+  uint8_t base_l_crbs, base_first_slot, base_delta;
+  bool base_group_hopping, base_sequence_hopping;
+  uint8_t prs_first_slot, prs_delta;
   uint8_t n_prs[2];
-  cplxf base[96];
+  cplxf base[2][96];
 };
 static struct pusch_dmrs_cache dmrs_live;
 
-/* n_cs = (n_DMRS^(1) + n_DMRS^(2) + n_PN(n_s)) mod 12 per slot (36.211 5.5.2.1.1), n_DMRS^(1) = 0, delta_ss = 0;
- * n_dmrs is the DCI field. */
+/* PUSCH DMRS configuration from SIB2 ul-ReferenceSignalsPUSCH (36.211 5.5.1.3, 5.5.2.1.1). */
+static bool dmrs_group_hopping;
+static bool dmrs_sequence_hopping;
+static uint32_t dmrs_delta_ss;
+static uint32_t dmrs_cyclic_shift;
+static const uint8_t pusch_n_dmrs1[8] = {0, 2, 3, 4, 6, 8, 9, 10};
+
+void msg3_real_set_dmrs_config(bool group_hopping, uint32_t delta_ss, bool sequence_hopping, uint32_t cyclic_shift)
+{
+  dmrs_group_hopping = group_hopping;
+  dmrs_delta_ss = delta_ss;
+  dmrs_sequence_hopping = sequence_hopping;
+  dmrs_cyclic_shift = cyclic_shift;
+  dmrs_live.base_valid = false;
+  dmrs_live.prs_valid = false;
+}
+
+static unsigned dmrs_gold_byte(srsran_sequence_state_t *seq)
+{
+  uint8_t bits[8] = {0};
+  unsigned value = 0;
+
+  srsran_sequence_state_apply_bit(seq, bits, bits, sizeof(bits));
+  for (unsigned i = 0; i < sizeof(bits); i++) value |= (unsigned)bits[i] << i;
+  return value;
+}
+
+/* n_cs = (n_DMRS^(1) + n_DMRS^(2) + n_PN(n_s)) mod 12 per slot (36.211 5.5.2.1.1); n_dmrs is the DCI field. */
 static srsran_crc_t *crc24a_live; /* the live encode's CRC table, built once */
 
 int lte_phy_mem_init(void)
@@ -133,38 +163,70 @@ static int pusch_fill_dmrs(struct pusch_dmrs_cache *c, cplxf (*dst)[96], struct 
     -0.8660254f - 0.5f * I, -0.5f - 0.8660254f * I, -I,
     0.5f - 0.8660254f * I, 0.8660254f - 0.5f * I,
   };
-  if (n_dmrs >= ARRAY_SIZE(pusch_n_dmrs2) || l_crbs < 1U || l_crbs > 8U || pci > 503U) return -EINVAL;
+  if (n_dmrs >= ARRAY_SIZE(pusch_n_dmrs2) || l_crbs < 1U || l_crbs > 8U || pci > 503U ||
+      dmrs_cyclic_shift >= ARRAY_SIZE(pusch_n_dmrs1)) return -EINVAL;
   uint32_t first_slot = 2U * ((slot / 2U) % 10U);
-  /* l_crbs <= 8 (bits 0-3), first_slot <= 18 (bits 8-12), the field in bits 13-15. */
-  uint32_t key = (pci << 16) | (n_dmrs << 13) | (first_slot << 8) | l_crbs;
-
   rec->l_crbs = (uint8_t)l_crbs;
   rec->slot = (uint8_t)first_slot;
   rec->pci = (uint16_t)pci;
   rec->n_dmrs = (uint8_t)n_dmrs;
-  if (key == ~c->last_nkey) return 0;
-  /* No group or sequence hopping: both slots use the same base sequence with different cyclic shifts. */
-  uint32_t group = pci % 30U;
-  uint32_t base_key = (group << 8) | l_crbs;
-  if (base_key != ~c->base_nkey) {
-    if (srsran_zc_sequence_generate_lte(group, 0U, 0.0f, l_crbs, c->base)) return -EINVAL;
-    c->base_nkey = ~base_key;
+
+  const bool base_hit = c->base_valid && c->base_pci == pci && c->base_l_crbs == l_crbs &&
+                        c->base_first_slot == first_slot && c->base_delta == dmrs_delta_ss &&
+                        c->base_group_hopping == dmrs_group_hopping &&
+                        c->base_sequence_hopping == dmrs_sequence_hopping;
+  if (!base_hit) {
+    srsran_sequence_state_t hopping;
+    if (dmrs_group_hopping) {
+      srsran_sequence_state_init(&hopping, pci / 30U);
+      srsran_sequence_state_advance(&hopping, 8U * first_slot);
+    }
+    const uint32_t f_ss = (pci + dmrs_delta_ss) % 30U;
+    for (uint32_t i = 0; i < 2U; i++) {
+      const uint32_t n_s = first_slot + i;
+      uint32_t group = f_ss;
+      if (dmrs_group_hopping) group = (group + dmrs_gold_byte(&hopping)) % 30U;
+      uint32_t v = 0;
+      if (!dmrs_group_hopping && dmrs_sequence_hopping && l_crbs >= 6U) {
+        srsran_sequence_state_t seq;
+        srsran_sequence_state_init(&seq, pci / 30U);
+        srsran_sequence_state_advance(&seq, n_s);
+        uint8_t bit = 0, out = 0;
+        srsran_sequence_state_apply_bit(&seq, &bit, &out, 1U);
+        v = out;
+      }
+      if (srsran_zc_sequence_generate_lte(group, v, 0.0f, l_crbs, c->base[i])) return -EINVAL;
+    }
+    c->base_valid = true;
+    c->base_pci = (uint16_t)pci;
+    c->base_l_crbs = (uint8_t)l_crbs;
+    c->base_first_slot = (uint8_t)first_slot;
+    c->base_delta = (uint8_t)dmrs_delta_ss;
+    c->base_group_hopping = dmrs_group_hopping;
+    c->base_sequence_hopping = dmrs_sequence_hopping;
   }
-  uint32_t prs_key = (pci << 8) | first_slot;
-  if (prs_key != ~c->prs_nkey) {
-    for (uint32_t i = 0; i < 2U; i++) c->n_prs[i] = (uint8_t)(pusch_n_prs(pci, 0U, first_slot + i) % 12U);
-    c->prs_nkey = ~prs_key;
+
+  const bool prs_hit = c->prs_valid && c->prs_pci == pci && c->prs_first_slot == first_slot &&
+                       c->prs_delta == dmrs_delta_ss;
+  if (!prs_hit) {
+    for (uint32_t i = 0; i < 2U; i++) {
+      c->n_prs[i] = (uint8_t)(pusch_n_prs(pci, dmrs_delta_ss, first_slot + i) % 12U);
+    }
+    c->prs_valid = true;
+    c->prs_pci = (uint16_t)pci;
+    c->prs_first_slot = (uint8_t)first_slot;
+    c->prs_delta = (uint8_t)dmrs_delta_ss;
   }
+
   for (uint32_t i = 0; i < 2U; i++) {
-    uint32_t n_cs = (pusch_n_dmrs2[n_dmrs] + c->n_prs[i]) % 12U;
+    const uint32_t n_cs = (pusch_n_dmrs1[dmrs_cyclic_shift] + pusch_n_dmrs2[n_dmrs] + c->n_prs[i]) % 12U;
     unsigned phase = 0;
     for (unsigned tone = 0; tone < l_crbs * SRSRAN_NRE; tone++) {
-      dst[i][tone] = c->base[tone] * twiddle[phase];
+      dst[i][tone] = c->base[i][tone] * twiddle[phase];
       phase += n_cs;
       if (phase >= ARRAY_SIZE(twiddle)) phase -= ARRAY_SIZE(twiddle);
     }
   }
-  c->last_nkey = ~key;
   return 0;
 }
 
@@ -377,7 +439,13 @@ int msg3_real_prepare_dmrs(uint32_t l_crbs, uint32_t slot, uint32_t pci)
   return msg3_prepare_dmrs(l_crbs, slot, pci, 0U);
 }
 
-static int pusch_tbs(const struct esp_sdr_pusch_allocation *grant)
+static int ul_subcarrier_shift;
+void msg3_real_set_ul_subcarrier_shift(int subcarriers)
+{
+  ul_subcarrier_shift = subcarriers;
+}
+
+int pusch_tbs(const struct esp_sdr_pusch_allocation *grant)
 {
   uint32_t l_crbs = grant->rb_count, rb_start = grant->rb_start, n_rb_ul = grant->bandwidth_prbs;
   if (l_crbs < 1U || l_crbs > 8U || n_rb_ul > N_IFFT / SRSRAN_NRE ||
@@ -466,7 +534,8 @@ static int pusch_encode_to(const struct esp_sdr_pusch_allocation *grant,
   int ret = pusch_fill_dmrs(&dmrs_live, st->dmrs, &pusch_dmrs, l_crbs, n_s, n_id_cell, grant->n_dmrs);
   if (ret != 0) return ret;
 
-  uint32_t re_offset = (N_IFFT - n_rb_ul * SRSRAN_NRE) / 2U + rb_start * SRSRAN_NRE;
+  uint32_t re_offset = (N_IFFT - n_rb_ul * SRSRAN_NRE) / 2U + rb_start * SRSRAN_NRE +
+                       (uint32_t)ul_subcarrier_shift;
   st->M = M;
   st->re_offset = re_offset;
   pusch_arena_reset();
@@ -764,11 +833,11 @@ static int stage_copy_rx_prefix(size_t words, bool restore)
 
   uint32_t *rx = stage_job.bank[0];
   uint32_t *backup = stage_job.bank[2] + capture_backup_offset;
-  memcpy(restore ? rx : backup, restore ? backup : rx, third * sizeof(*rx));
+  pie_copy_words(restore ? rx : backup, restore ? backup : rx, third);
   if (spill) {
     rx += third;
     backup = stage_job.bank[1] + second_offset;
-    memcpy(restore ? rx : backup, restore ? backup : rx, spill * sizeof(*rx));
+    pie_copy_words(restore ? rx : backup, restore ? backup : rx, spill);
   }
   return 0;
 }

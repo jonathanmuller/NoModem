@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* The control region of one 20 MHz subframe: CRS, PCFICH, PHICH, then the PDCCH search (formats 0/1A, and 2 in
- * the UE space) with tail-biting Viterbi; only candidates whose CCEs all carry power are decoded. */
+/* The control region of one 20 MHz subframe: CRS, PCFICH, PHICH, then the PDCCH search (formats 0/1A, plus
+ * 2/2A in the UE space) with tail-biting Viterbi; only candidates whose CCEs all carry power are decoded. */
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -13,6 +13,8 @@
 #include "esp_sdr/dl_decode.h"
 #include "lte_phy_internal.h"
 #include "lte20_priv.h"
+#include "lte20_dci.h"
+#include <esp_sdr/msg3_real.h>
 #include <l20_tables.h> /* the cell's tables: here, or CONFIG_LTE_CELL_DIR's */
 
 #if !CONFIG_LTE_PHY_ANY_CELL
@@ -22,9 +24,8 @@ _Static_assert(L20_TAB_PCI == LTE20_PCI && L20_TAB_NPRB == LTE20_NPRB, "tables o
 #endif
 
 enum {
-	dci2_bits = L20_DCI_2_BITS,       /* 51 */
-	dci_max = dci2_bits + 16,
-	coded_max = 3 * dci_max,          /* 201 */
+	dci_max = 54 + 16,                /* max format 2 size (100 PRB, 4 ports) plus CRC */
+	coded_max = 3 * dci_max,          /* 210 */
 	cce_bits = 72,
 	max_cce = 84,
 };
@@ -32,24 +33,81 @@ enum {
 /* The cell's tables: l20_tables.h's, or lte20_cell_set()'s (any-cell builds). */
 static const uint16_t *pdcch_regs[3] = {l20_pdcch_regs_cfi1, l20_pdcch_regs_cfi2, l20_pdcch_regs_cfi3};
 static const uint16_t *pdcch_nregs = l20_pdcch_nregs, *pcfich_regs = l20_pcfich_regs;
+#if CONFIG_LTE_PHY_ANY_CELL
+static const uint16_t (*phich_regs)[3] = l20_phich_regs;
+static int phich_ngroups = L20_PHICH_GROUPS;
+#else
+static const uint16_t (*const phich_regs)[3] = l20_phich_regs;
+#define phich_ngroups L20_PHICH_GROUPS
+#endif
 /* DCI 0/1A bits: 28 at 100 PRB (l20_tables.h), 27 at 75 (none of 36.212's ambiguous sizes). */
 #define dci_bits (15 + L20_RIV_BITS)
+
+static const bool dci2_probe_enabled = true;
+static int dci2_nbits(void) { return lte20_dci2_bits(L20_NPRB, lte20_cell_ports()); }
+static int dci2a_nbits(void) { return lte20_dci2a_bits(L20_NPRB, lte20_cell_ports()); }
 #if !CONFIG_LTE_PHY_ANY_CELL
 _Static_assert(15 + 13 == L20_DCI_0_1A_BITS, "DCI 1A size");
 #endif
+
+int lte20_cell_offset_prb(void)
+{
+#if CONFIG_LTE_PHY_ANY_CELL
+	return (l20_nprb - (l20_nprb & 1 ? 49 : 50)) / 2;
+#else
+	return (LTE20_NPRB - 50) / 2;
+#endif
+}
+
+int lte20_render_prbs(void)
+{
+#if CONFIG_LTE_PHY_ANY_CELL
+	return (l20_nprb & 1) ? 49 : 50;
+#else
+	return 50;
+#endif
+}
+
+int lte20_cell_prbs(void)
+{
+#if CONFIG_LTE_PHY_ANY_CELL
+	return l20_nprb;
+#else
+	return LTE20_NPRB;
+#endif
+}
+
+int lte20_cell_ports(void)
+{
+#if CONFIG_LTE_PHY_ANY_CELL
+	return l20_ports;
+#else
+	return 2;
+#endif
+}
+
+int lte20_cell_pci(void)
+{
+	return l20_pci;
+}
 
 int lte20_cell_set(int pci, int ports, int phich_res, bool phich_ext, int nprb)
 {
 #if CONFIG_LTE_PHY_ANY_CELL
 	enum { regs_max = 8 * LTE20_NPRB };
 	static uint16_t (*regs)[regs_max], nregs[3], pcfich[4]; /* 4.8 KB made once, off the internal RAM if it can */
+	static uint16_t phich_dyn[25][3];
+	int ngroups = 0;
 
 	if (nprb != 75 && nprb != 100) return -ENOTSUP;
 	const int ret = lte20_init(); /* the bin map follows the width */
 
 	if (ret != 0) return ret;
 	if (regs == NULL && (regs = l20_alloc(3 * sizeof(*regs))) == NULL) return -ENOMEM;
-	if (cell_regs_make(pci, phich_res, phich_ext, ports, nprb, regs[0], regs_max, nregs) != 0) return -EINVAL;
+	if (cell_regs_make(pci, phich_res, phich_ext, ports, nprb, regs[0], regs_max, nregs, phich_dyn, &ngroups) != 0)
+		return -EINVAL;
+	phich_regs = phich_dyn;
+	phich_ngroups = ngroups;
 	for (int i = 0; i < 4; i++) pcfich[i] = (uint16_t)((6 * (pci % (2 * nprb)) + 6 * (i * nprb / 2)) % (12 * nprb));
 	l20_nprb = nprb;
 	l20_bins();
@@ -58,6 +116,10 @@ int lte20_cell_set(int pci, int ports, int phich_res, bool phich_ext, int nprb)
 	pcfich_regs = pcfich;
 	l20_pci = pci;
 	l20_ports = ports;
+	/* 75 PRB cells: the 50 PRB renderer sits half a PRB off the cell grid (6 subcarriers = 90 kHz). */
+	msg3_real_set_ul_subcarrier_shift(((nprb - 50) & 1) ? 6 : 0);
+	msg3_real_set_dmrs_config(LTE20_DMRS_GROUP_HOPPING != 0, LTE20_DMRS_DELTA_SS,
+				  LTE20_DMRS_SEQ_HOPPING != 0, LTE20_DMRS_CYCLIC_SHIFT);
 	return 0;
 #else
 	(void)phich_res;
@@ -148,13 +210,13 @@ static int pcfich(const struct l20_control_state *cs, unsigned sf, float *qualit
 static int phich(const struct l20_control_state *cs, unsigned sf, unsigned prb, unsigned dmrs, float *corr)
 {
 	/* 36.211 6.9: group and sequence from the PUSCH's lowest PRB and DMRS shift (FDD). */
-	const unsigned group = (prb + dmrs) % L20_PHICH_GROUPS;
-	const unsigned seq = (prb / L20_PHICH_GROUPS + dmrs) % 8U;
+	const unsigned group = (prb + dmrs) % (unsigned)phich_ngroups;
+	const unsigned seq = (prb / (unsigned)phich_ngroups + dmrs) % 8U;
 	static const int8_t walsh[4][4] = {{1, 1, 1, 1}, {1, -1, 1, -1}, {1, 1, -1, -1}, {1, -1, -1, 1}};
 	float soft[24], scramble[12], sum = 0, total = 0;
 	srsran_sequence_state_t state;
 
-	for (int r = 0; r < 3; r++) reg_soft(cs, l20_phich_regs[group][r], soft + 8 * r);
+	for (int r = 0; r < 3; r++) reg_soft(cs, phich_regs[group][r], soft + 8 * r);
 	srsran_sequence_state_init(&state, ((sf + 1U) * (2U * l20_pci + 1U) << 9) + l20_pci);
 	srsran_sequence_state_gen_f(&state, 1.0f, scramble, 12);
 	/* Symbol i = z * w[i % 4] * (1 - 2 c[i]); z = (1 + j) (ACK: -(1 + j)); sequences 4..7 carry j w. */
@@ -220,7 +282,7 @@ void l20_vit_pie(int16_t *m, const int16_t *y, int steps, uint8_t *trace, const 
 #define l20_vit l20_vit_pie
 
 /* The longest word (format 2, 67 bits) runs one more step at the end: the kernel takes even counts. */
-enum { vit_wrap = 24, vit_steps = dci_max + 2 * vit_wrap + 1 };
+enum { vit_wrap = 24, vit_steps = dci_max + 2 * vit_wrap + (dci_max & 1) };
 _Static_assert(vit_steps * 64 <= L20_TRACE_BYTES && vit_steps % 2 == 0, "trace memory");
 
 /* soft[3 d]: positive = bit 0, within +-250. The circular code is decoded over its last vit_wrap bits, all of
@@ -302,7 +364,7 @@ struct search {
 	int8_t (*soft)[cce_bits];        /* per CCE, descrambled; a full-power bit is about 24 */
 	const uint8_t *scramble;         /* the PDCCH scrambling sequence, packed, first bit = MSB */
 	float scale, floor;
-	uint8_t order[2][coded_max];     /* formats 0/1A, format 2 */
+	uint8_t order[3][coded_max];     /* formats 0/1A, format 2, format 2A */
 };
 
 static void cce_gather(struct search *s, int cce)
@@ -347,7 +409,8 @@ static bool decode(const struct search *s, int cce, int level, int nbits, uint8_
 {
 	int16_t acc[coded_max] = {0};
 	uint8_t coded[coded_max];
-	const uint8_t *order = s->order[nbits != dci_bits];
+	const int d2 = dci2_nbits();
+	const uint8_t *order = nbits == dci_bits ? s->order[0] : nbits == d2 ? s->order[1] : s->order[2];
 	const int d = nbits + 16, e = level * cce_bits, coded_bits = 3 * d;
 	int32_t agree = 0, total = 0;
 
@@ -374,44 +437,6 @@ static bool common_rnti(uint16_t rnti)
 	return rnti == 0xffffU || rnti == 0xfffeU || (rnti >= 1U && rnti <= 10U);
 }
 
-extern int srsran_ra_tbs_from_idx(uint32_t tbs_idx, uint32_t n_prb);
-extern int srsran_ra_tbs_idx_from_mcs(uint32_t mcs, bool use_tbs_index_alt, bool is_ul);
-
-/* Localized type 2 RIV at the cell's width. */
-static void prb_set(struct lte20_dl_grant *g, unsigned prb)
-{
-	if (prb < (unsigned)L20_NPRB) g->prb[prb / 32U] |= 1U << (prb % 32U);
-}
-
-static bool prb_done(struct lte20_dl_grant *g)
-{
-	unsigned n = 0;
-
-	for (unsigned p = (unsigned)L20_NPRB; p-- > 0;) {
-		if (g->prb[p / 32U] & (1U << (p % 32U))) {
-			g->rb_start = (uint8_t)p;
-			n++;
-		}
-	}
-	g->nprb = (uint8_t)n;
-	return n > 0;
-}
-
-/* Modulation and block size of a C-RNTI block (36.213 7.1.7): false for a reserved combination. */
-static bool mcs_tbs(struct lte20_dl_grant *g)
-{
-	g->modulation = g->mcs <= 9U || g->mcs == 29U ? 2 : (g->mcs <= 16U || g->mcs == 30U ? 4 : 6);
-	g->tbs = 0;
-	if (g->mcs <= 28U) {
-		const int idx = srsran_ra_tbs_idx_from_mcs(g->mcs, false, false);
-		const int tbs = idx >= 0 ? srsran_ra_tbs_from_idx((uint32_t)idx, g->nprb) : -1;
-
-		if (tbs <= 0 || tbs > 0xffff) return false;
-		g->tbs = (uint16_t)tbs;
-	}
-	return true;
-}
-
 /* 36.212 5.3.3.1.3: a PDCCH order (format 1A, localized, RIV all ones): preamble index 6, PRACH mask index 4. */
 static bool parse_order(const uint8_t *b, struct lte20_control *out)
 {
@@ -431,8 +456,8 @@ static bool parse_1a(const uint8_t *b, uint16_t rnti, int cce, int level, struct
 	}
 	memset(g, 0, sizeof(*g));
 	if (riv_to_rb(field(b + 2, r), (uint32_t)L20_NPRB, &start, &len)) return false;
-	for (unsigned p = start; p < start + len; p++) prb_set(g, p);
-	(void)prb_done(g);
+	for (unsigned p = start; p < start + len; p++) lte20_dci_prb_set(g, L20_NPRB, p);
+	(void)lte20_dci_prb_done(g, L20_NPRB);
 	g->format = 1;
 	g->rnti = rnti;
 	g->cce = (uint8_t)cce;
@@ -451,46 +476,7 @@ static bool parse_1a(const uint8_t *b, uint16_t rnti, int cce, int level, struct
 		g->tbs = (uint16_t)tbs;
 		return true;
 	}
-	return mcs_tbs(g);
-}
-
-/* 36.212 5.3.3.1.5 at 100 PRB, FDD, two ports: header, 25 allocation bits, TPC 2, HARQ 3, swap, 2 x (MCS 5, NDI,
- * RV 2), precoding 3. */
-static bool parse_2(const uint8_t *b, uint16_t rnti, int cce, int level, struct lte20_dl_grant *g)
-{
-	enum { P = 4, groups = LTE20_NPRB / P, type1_bits = groups - 3 };
-	const bool on[2] = {!(field(b + 32, 5) == 0U && field(b + 38, 2) == 1U),
-			    !(field(b + 40, 5) == 0U && field(b + 46, 2) == 1U)};
-	const int tb = on[0] ? 0 : 1;
-
-	memset(g, 0, sizeof(*g));
-	if (b[0] == 0U) {
-		for (unsigned i = 0; i < groups; i++) {
-			for (unsigned j = 0; b[1 + i] && j < P; j++) prb_set(g, i * P + j);
-		}
-	} else {
-		/* 36.213 7.1.6.2: subset p holds every P-th group; the shift moves the 22-bit window to its end. */
-		const unsigned p = field(b + 1, 2);
-		const unsigned subset = p == 0U ? 28U : 24U; /* PRBs of the subset at 100 PRB */
-		const unsigned shift = b[3] ? subset - type1_bits : 0U;
-
-		for (unsigned i = 0; i < type1_bits; i++) {
-			if (b[4 + i]) prb_set(g, ((i + shift) / P) * P * P + p * P + (i + shift) % P);
-		}
-	}
-	if (!prb_done(g) || (!on[0] && !on[1])) return false;
-	g->format = 2;
-	g->rnti = rnti;
-	g->cce = (uint8_t)cce;
-	g->aggregation = (uint8_t)level;
-	g->tpc = (uint8_t)field(b + 26, 2);
-	g->harq = (uint8_t)field(b + 28, 3);
-	g->mcs = (uint8_t)field(b + 32 + 8 * tb, 5);
-	g->ndi = b[37 + 8 * tb];
-	g->rv = (uint8_t)field(b + 38 + 8 * tb, 2);
-	g->precoding = (uint8_t)field(b + 48, 3);
-	g->unsupported = (on[0] && on[1]) || g->precoding > 4U;
-	return mcs_tbs(g);
+	return lte20_dci_mcs_tbs(g);
 }
 
 /* 36.212 5.3.3.1.1. */
@@ -501,46 +487,19 @@ static bool parse_0(const uint8_t *b, uint16_t rnti, int cce, int level, struct 
 	g->rnti = rnti;
 	g->cce = (uint8_t)cce;
 	g->aggregation = (uint8_t)level;
+	const int r = L20_RIV_BITS;
 	g->hopping = b[1];
-	g->riv = (uint16_t)field(b + 2, 13);
+	g->riv = (uint16_t)field(b + 2, r);
 	uint32_t rb, nprb;
-	if (riv_to_rb(g->riv, LTE20_NPRB, &rb, &nprb)) return false;
+	if (riv_to_rb(g->riv, (uint32_t)L20_NPRB, &rb, &nprb)) return false;
 	g->rb_start = (uint8_t)rb;
 	g->nprb = (uint8_t)nprb;
-	g->mcs = (uint8_t)field(b + 15, 5);
-	g->ndi = b[20];
-	g->tpc = (uint8_t)field(b + 21, 2);
-	g->dmrs = (uint8_t)field(b + 23, 3);
-	g->cqi = b[26];
+	g->mcs = (uint8_t)field(b + 2 + r, 5);
+	g->ndi = b[7 + r];
+	g->tpc = (uint8_t)field(b + 8 + r, 2);
+	g->dmrs = (uint8_t)field(b + 10 + r, 3);
+	g->cqi = b[13 + r];
 	return true;
-}
-
-struct dci2_job {
-	const struct search *s;
-	uint8_t *trace;
-	int cce, level;
-	bool busy, ok;
-	uint16_t rnti;
-	uint8_t bits[dci_max];
-};
-
-static void dci2_run(void *arg)
-{
-	struct dci2_job *j = arg;
-
-	j->ok = decode(j->s, j->cce, j->level, dci2_bits, j->bits, &j->rnti, j->trace);
-}
-
-static void dci2_take(struct dci2_job *j, const struct lte20_request *req, struct lte20_control *out)
-{
-	if (!j->busy) return;
-	l20_job_wait();
-	j->busy = false;
-	if (j->ok) {
-		if (j->rnti == req->rnti && !out->dl_found && parse_2(j->bits, j->rnti, j->cce, j->level, &out->dl)) {
-			out->dl_found = true;
-		}
-	}
 }
 
 int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
@@ -560,11 +519,13 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	for (int l = 0; l < 3; l++) cs->rot[l] = cexpf(-I * l20_cfo_turn(l));
 	/* Symbol 0's FFT on the other core while this one resamples symbol 1, then symbol 1's FFT during CRS/PCFICH. */
 	const bool both = (req->want & (LTE20_WANT_DL | LTE20_WANT_UL)) != 0U;
+	/* 4-port PHICH reads still need symbol 1's CRS (ports 2/3). */
+	const bool sym1 = both || (req->want & LTE20_WANT_PHICH) != 0U;
 	bool have1 = false, joined1 = false; /* symbol 1 resampled; its FFT already waited for */
 
 	if (!l20_resample(span, start, 0, cs->shift, l20.fft[0])) return -ENODATA;
 	l20_fft_start(l20.fft[0]);
-	if (both) have1 = l20_resample(span, start, 1, cs->shift, l20.fft[1]);
+	if (sym1) have1 = l20_resample(span, start, 1, cs->shift, l20.fft[1]);
 	l20_fft_wait();
 	if (have1) l20_fft_start(l20.fft[1]);
 	l20_crs(l20.fft[0], 2U * sf, 0, 0, cs->h0, &cs->first0);
@@ -644,7 +605,8 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 		s->floor = 6.0f; /* a full-power bit is about 24 */
 	}
 	rate_order(dci_bits + 16, s->order[0]);
-	rate_order(dci2_bits + 16, s->order[1]);
+	rate_order(dci2_nbits() + 16, s->order[1]);
+	rate_order(dci2a_nbits() + 16, s->order[2]);
 	if (have2) l20_fft_wait();
 
 	/* Candidates: common space, then the C-RNTI UE space (36.213 9.1.1). */
@@ -681,29 +643,18 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 			}
 		}
 	}
-	/* Format 2 decodes run on the other core (own Viterbi memory) while this core does the rest; one in flight. */
-	struct dci2_job job = {.s = s};
-	const size_t mark = pusch_arena_mark();
-
-	job.trace = pusch_arena_alloc(L20_TRACE_BYTES); /* NULL (no arena): format 2 decoded here, after 0/1A */
 	for (int i = 0; i < n && !(out->dl_found >= want_dl && out->ul_found >= want_ul); i++) {
 		uint8_t bits[dci_max];
 		uint16_t rnti;
+		bool matched = false;
 
 		if (!powered(s, list[i].cce, list[i].level)) continue;
-		const bool two = list[i].ue && want_dl && !out->dl_found;
-
-		if (two && job.trace != NULL) {
-			dci2_take(&job, req, out);
-			if (!out->dl_found) {
-				job.cce = list[i].cce;
-				job.level = list[i].level;
-				job.busy = true;
-				l20_job_start(dci2_run, &job);
-			}
-		}
-		/* Formats 0 and 1A share a size; format 2 is UE space only. */
+		/* Formats 0 and 1A share a size and are tried first: a real DCI 0/1A for us skips the longer probes. */
 		if (decode(s, list[i].cce, list[i].level, dci_bits, bits, &rnti, l20.trace)) {
+			if (rnti == req->rnti) {
+				out->dl_crc |= 1U;
+				matched = true;
+			}
 			if (rnti == req->rnti && want_dl && !common_only && parse_order(bits, out)) {
 			} else if (rnti == req->rnti && want_dl && !out->dl_found &&
 				   parse_1a(bits, rnti, list[i].cce, list[i].level, &out->dl)) {
@@ -713,14 +664,24 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 				out->ul_found = true;
 			}
 		}
-		if (two && job.trace == NULL && !out->dl_found &&
-		    decode(s, list[i].cce, list[i].level, dci2_bits, bits, &rnti, l20.trace)) {
-			if (rnti == req->rnti && parse_2(bits, rnti, list[i].cce, list[i].level, &out->dl)) {
+		/* UE-space DL formats: DCI 2 (TM4) and 2A (TM3), sized for the cell's PRBs and 2/4 ports. */
+		const bool two = !matched && list[i].ue && want_dl && !out->dl_found && !out->order;
+		if (dci2_probe_enabled && two &&
+		    decode(s, list[i].cce, list[i].level, dci2_nbits(), bits, &rnti, l20.trace) &&
+		    rnti == req->rnti) {
+			out->dl_crc |= 2U;
+			if (lte20_dci_parse_2(bits, L20_NPRB, lte20_cell_ports(), rnti, list[i].cce,
+					      list[i].level, &out->dl))
 				out->dl_found = true;
-			}
+		}
+		if (dci2_probe_enabled && two && !out->dl_found &&
+		    decode(s, list[i].cce, list[i].level, dci2a_nbits(), bits, &rnti, l20.trace) &&
+		    rnti == req->rnti) {
+			out->dl_crc |= 4U;
+			if (lte20_dci_parse_2a(bits, L20_NPRB, lte20_cell_ports(), rnti, list[i].cce,
+					       list[i].level, &out->dl))
+				out->dl_found = true;
 		}
 	}
-	dci2_take(&job, req, out);
-	pusch_arena_rewind(mark);
 	return 0;
 }

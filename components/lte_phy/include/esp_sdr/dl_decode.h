@@ -81,6 +81,7 @@ struct esp_sdr_rrc_setup_sr {
 	uint8_t transaction;
 	uint8_t ta_command;
 	uint8_t srb1_lcg;
+	uint8_t transmission_mode; /* raw transmissionMode value; 0xff when not signalled */
 	bool ta_present;
 	bool sr_present;
 	bool cqi_present;      /* cqi-ReportPeriodic setup */

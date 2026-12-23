@@ -14,7 +14,7 @@ endif()
 # Receive-only builds for any cell (the scanner): no send side and no PRACH waveform. The send side's lte_ue comes
 # from the app (a component's REQUIRES cannot follow its Kconfig), its headers by path.
 set(requires esp_sdr sdr_os lte_phy)
-if(CONFIG_LTE_PHY_ANY_CELL)
+if(CONFIG_LTE_PHY_ANY_CELL AND NOT CONFIG_LTE20_ANY_CELL_TX)
   set(tx_srcs)
 endif()
 idf_component_register(SRCS ${rx_srcs} "lte20_pie.S" ${tx_srcs}
@@ -25,6 +25,6 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -fno-strict-aliasing)
 # The hot paths at -O2 (the image builds at -Os).
 set_source_files_properties(${rx_srcs} PROPERTIES COMPILE_OPTIONS "-O2;-fcx-limited-range;-fno-math-errno" COMPILE_DEFINITIONS "_GNU_SOURCE")
 # The PRACH waveforms (DAC words, little-endian uint32).
-if(NOT CONFIG_LTE_PHY_ANY_CELL)
+if(NOT CONFIG_LTE_PHY_ANY_CELL OR CONFIG_LTE20_ANY_CELL_TX)
   target_add_binary_data(${COMPONENT_LIB} "${prach}" BINARY ALIGN 4)
 endif()

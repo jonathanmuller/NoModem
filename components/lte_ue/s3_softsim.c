@@ -137,8 +137,18 @@ int s3_softsim_authenticate(const struct s3_softsim_profile *profile,
 	struct milenage_result result = {0};
 	int rc;
 
+	if (!profile || !sequence || !rand || !autn || !response) return -EINVAL;
 	_Static_assert(sizeof(sequence->slots) == sizeof(state.seq), "SQN slots");
 	ss_memzero(response, sizeof(*response));
+	switch (s3_softsim_mode()) {
+	case S3_SIM_REMOTE:
+		return s3_softsim_remote_authenticate(rand, autn, response);
+	case S3_SIM_SOFTSIM:
+		break;
+	case S3_SIM_NONE:
+	default:
+		return -ENODATA;
+	}
 	memcpy(keys.k, profile->key, sizeof(keys.k));
 	memcpy(keys.opc, profile->opc, sizeof(keys.opc));
 	memcpy(state.seq, sequence->slots, sizeof(state.seq));
@@ -146,7 +156,9 @@ int s3_softsim_authenticate(const struct s3_softsim_profile *profile,
 	switch (milenage_usim_check(&keys, &state, &result, rand, autn)) {
 	case 0:
 		memcpy(sequence->slots, state.seq, sizeof(state.seq));
-		memcpy(response->res, result.res, sizeof(response->res));
+		_Static_assert(sizeof(result.res) <= sizeof(response->res), "RES buffer");
+		memcpy(response->res, result.res, sizeof(result.res));
+		response->res_len = (uint8_t)sizeof(result.res);
 		memcpy(response->ck, result.ck, sizeof(response->ck));
 		memcpy(response->ik, result.ik, sizeof(response->ik));
 		rc = 0;

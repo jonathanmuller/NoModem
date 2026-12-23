@@ -1,8 +1,10 @@
 /* SPDX-FileCopyrightText: Copyright (C) 2013-2026 Software Radio Systems Limited */
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Written for this project except rm_isdummy, which follows srsRAN 4G's srsran_rm_turbo_rx (rm_turbo.c). */
-/* One transport block (one code block, QPSK/16QAM/64QAM) from a 20 MHz subframe capture, DCI 1A or DCI 2 (TM4):
- * CRS channel and residual CFO, soft demap and rate dematch per data symbol, turbo decode and CRC24A. */
+/* One transport block (one code block, QPSK/16QAM/64QAM) from a 20 MHz subframe capture, DCI 1A / DCI 2 (TM4) /
+ * DCI 2A (TM3): CRS channel and residual CFO, soft demap and rate dematch per data symbol, turbo decode and CRC24A.
+ * A 4-port DCI 2 one-codeword grant is either transmit diversity (precoding 0) or a 1-layer rank-1 codebook
+ * precoder (1..16); DCI 2A one-codeword is transmit diversity (precoding 0). */
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -17,7 +19,9 @@
 
 #include "lte_phy_internal.h"
 #include "lte20_grid.h"
+#include "lte20_dci.h"
 #include "lte20_priv.h"
+#include <esp_sdr/esp_sdr_tx.h>
 
 static bool has_crs(int l)
 {
@@ -209,7 +213,7 @@ static struct pusch_workspace turbo_workspace(void **heap, int K)
 	struct pusch_workspace w = {0};
 
 	*heap = NULL;
-#if CONFIG_LTE_PHY_ANY_CELL
+#if CONFIG_LTE_PHY_ANY_CELL && !CONFIG_LTE20_ANY_CELL_TX
 	/* Receive-only builds keep off the DAC banks' API: the same 128 KB (the decoder's own buffers come from it too)
 	 * from the heap, PSRAM on boards that have it. */
 	const size_t bytes = 128U * 1024U;
@@ -331,8 +335,18 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	/* One layer: the second port's precoder weight (36.211 table 6.3.4.2.3-1). */
 	static const cf weight[4] = {1, -1, I, -I};
 	const bool diversity = grant->precoding == 0U;
-	const cf w = diversity ? 0 : weight[grant->precoding - 1U];
+	const cf w = diversity ? 0 : grant->precoding <= 4U ? weight[grant->precoding - 1U] : 0;
 	float power = 0;
+#if CONFIG_LTE_PHY_ANY_CELL
+	const bool four_rank1 = L20_FOUR && !diversity && grant->format == 2U;
+	float w4r[4], w4i[4];
+	cf w4[4] = {0};
+
+	if (four_rank1) {
+		lte20_dci_rank1_w4(grant->precoding - 1U, w4r, w4i);
+		for (unsigned i = 0; i < 4U; i++) w4[i] = (float)w4r[i] + (float)w4i[i] * I;
+	}
+#endif
 
 	for (int port = 0; port < 2; port++) {
 		for (int g = 0; g < np; g++) {
@@ -395,6 +409,14 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 
 		if (diversity) {
 			power += crealf(h0 * conjf(h0)) + crealf(h1 * conjf(h1));
+#if CONFIG_LTE_PHY_ANY_CELL
+		} else if (four_rank1) {
+			const int k = kp0 + 3 * g;
+			const cf h2 = l20_h(cs->h2, cs->first2, k), h3 = l20_h(cs->h3, cs->first3, k);
+			const cf h = h0 * w4[0] + h1 * w4[1] + h2 * w4[2] + h3 * w4[3];
+
+			power += crealf(h * conjf(h));
+#endif
 		} else {
 			const cf h = h0 + w * h1;
 
@@ -482,6 +504,21 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 
 						hh[port] = u + (v - u) * f;
 					}
+#if CONFIG_LTE_PHY_ANY_CELL
+					if (four_rank1) {
+						const cf h2 = l20_h(cs->h2, cs->first2, kabs);
+						const cf h3 = l20_h(cs->h3, cs->first3, kabs);
+						const cf h = hh[0] * w4[0] + hh[1] * w4[1] + h2 * w4[2] + h3 * w4[3];
+						const cf x = conjf(h) * y;
+
+						if (qm == 2) {
+							dematch_put(&d, crealf(x));
+							dematch_put(&d, cimagf(x));
+						} else {
+							qam_put(&d, x, crealf(h * conjf(h)), qm, unit, pass == 0 ? sums : NULL);
+						}
+					} else
+#endif
 					if (diversity) {
 						float soft[4];
 

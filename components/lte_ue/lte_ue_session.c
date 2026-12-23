@@ -1171,6 +1171,7 @@ SDR_NOINLINE void rach_dl_session(struct lte_ue *ue, struct rach_setup_uplink *s
 		struct s3_lte_srb1_event scratch, *rev = &scratch;
 		if (dl->rrc_count < dl_rrc_events) rev = &dl->rrc[dl->rrc_count++];
 		int n = s3_softsim_answer_srb1(pdu, size, rev, &msg, &auth, dl->reply, sizeof(dl->reply));
+		if (n == -EINPROGRESS) continue; /* remote SIM exchange: poll again next step */
 		s3_lte_srb1_rx_pop(&dl->rx);
 		if (rev->nas || n == -ENODATA) rach_dl_nas_event(dl, &msg, n > 0 ? auth : dl_auth_none, n);
 		if (n <= 0) continue;

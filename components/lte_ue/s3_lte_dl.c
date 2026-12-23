@@ -819,7 +819,44 @@ int s3_lte_srb1_rx_mac(struct s3_lte_srb1_rx *rx, const uint8_t *pdu, size_t siz
 		return sdus;
 	}
 	result->kind = S3_LTE_SRB1_RX_DATA;
-	result->rlc = (int8_t)s3_lte_rlc_am_rx_pdu(&rx->rlc, srb1->bytes, srb1->size, srb1_deliver, rx);
+	const uint16_t vr_before = rx->rlc.vr_r, seg_so_before = rx->rlc.seg_so;
+	const uint32_t held_before = rx->rlc.held;
+	result->rlc_vr = vr_before;
+	result->rlc_seg_so = seg_so_before;
+	result->rlc_held = (uint16_t)(held_before & 0xffffU);
+	struct s3_lte_rlc_amd amd;
+	const int parse = s3_lte_rlc_amd_parse(srb1->bytes, srb1->size, &amd);
+	if (parse == 0) {
+		result->rlc_sn = amd.sn;
+		result->rlc_so = amd.so;
+		result->rlc_fi = amd.fi;
+		result->rlc_segment = amd.segment;
+		result->rlc_lsf = amd.lsf;
+		result->rlc_poll = amd.poll;
+	}
+	const int rc = s3_lte_rlc_am_rx_pdu(&rx->rlc, srb1->bytes, srb1->size, srb1_deliver, rx);
+	result->rlc = (int8_t)rc;
+	if (rc > 0) {
+		result->rlc_reason = S3_LTE_SRB1_RLC_DELIVERED;
+	} else if (rc < 0 || parse != 0) {
+		result->rlc_reason = S3_LTE_SRB1_RLC_ERROR;
+	} else {
+		const unsigned offset = (amd.sn + S3_LTE_RLC_SN_MOD - vr_before) % S3_LTE_RLC_SN_MOD;
+		const size_t end = (size_t)amd.so + amd.size;
+		if (offset >= S3_LTE_RLC_RX_WINDOW ||
+		    (offset < 32U && ((held_before >> offset) & 1U))) {
+			result->rlc_reason = S3_LTE_SRB1_RLC_DUP;
+		} else if (offset > 0) {
+			result->rlc_reason = amd.segment ? S3_LTE_SRB1_RLC_FUTURE_SEGMENT :
+							  S3_LTE_SRB1_RLC_HELD;
+		} else if (amd.so > seg_so_before || end <= seg_so_before) {
+			result->rlc_reason = S3_LTE_SRB1_RLC_GAP;
+		} else {
+			result->rlc_reason = S3_LTE_SRB1_RLC_PARTIAL;
+		}
+	}
+	result->rlc_held = (uint16_t)(rx->rlc.held & 0xffffU);
+	result->rlc_seg_so = rx->rlc.seg_so;
 	return sdus;
 }
 

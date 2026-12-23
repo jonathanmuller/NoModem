@@ -7,6 +7,8 @@
 #include "s3_lte_dl.h"
 #include "s3_lte_sec.h"
 
+#include <stdbool.h>
+
 /* The soft SIM: profile, provisioning, attach request and authentication (s3_softsim.c,
  * s3_softsim_provision.c). */
 
@@ -22,7 +24,8 @@ struct s3_softsim_sequence {
 };
 
 struct s3_softsim_response {
-	uint8_t res[8];
+	uint8_t res[16];
+	uint8_t res_len;
 	uint8_t ck[16];
 	uint8_t ik[16];
 	uint8_t auts[14];
@@ -35,11 +38,32 @@ void s3_softsim_profile_clear(struct s3_softsim_profile *profile);
 /* SIM state (s3_softsim_provision.c). Install: hex TLV (even length, at most S3_SOFTSIM_HEX_MAX) becomes the
  * profile with fresh SQN state and session; -EINVAL keeps the old one. Clear: empties all. */
 #define S3_SOFTSIM_HEX_MAX 512
+#define S3_LTE_NAS_APN_MAX 14
+enum s3_sim_mode {
+	S3_SIM_NONE = 0,	/* No subscriber loaded. */
+	S3_SIM_SOFTSIM,		/* Local Onomondo SoftSIM profile (Milenage). */
+	S3_SIM_REMOTE,		/* Physical/USIM proxy over the USB console (IMSI only). */
+};
 int s3_softsim_install(const char *hex, size_t len);
 /* The same for a decoded profile. */
 void s3_softsim_set(const struct s3_softsim_profile *profile);
 bool s3_softsim_loaded(void);
+enum s3_sim_mode s3_softsim_mode(void);
+/* Active APN of the loaded subscriber: SoftSIM uses CONFIG_LTE_NAS_APN or a runtime override; Remote is
+ * always empty (network default). */
+const char *s3_softsim_apn(void);
+/* Runtime APN override for SoftSIM (NULL or "default": network default/empty). Rejects invalid or overlong
+ * APNs, any non-empty APN in Remote mode and non-empty APNs in NONE mode; resets the attach session on success. */
+int s3_softsim_set_apn(const char *apn);
 void s3_softsim_clear(void);
+/* Turn the remote proxy off: clears a Remote subscriber, but keeps a loaded SoftSIM (returns -EBUSY). */
+int s3_softsim_remote_off(void);
+
+/* Remote SIM (PC/USIM proxy): the profile holds only the 15-digit IMSI and AUTHENTICATE goes over the console. */
+int s3_softsim_install_remote(const char *imsi, size_t len);
+bool s3_softsim_remote_active(void);
+int s3_softsim_remote_authenticate(const uint8_t rand[16], const uint8_t autn[16],
+				   struct s3_softsim_response *response);
 
 /* Build the initial SRB1 message from the loaded profile (pdn_pco: see s3_lte_attach_request). */
 int s3_softsim_prepare_attach(uint8_t transaction, bool pdn_pco, uint8_t *out, size_t capacity);
@@ -77,10 +101,15 @@ enum s3_lte_esm_type {
 /* Largest UL NAS message in the 40-byte SRB1 reply: PDCP 1 + ULInformationTransfer (19 + 8n bits) + MAC-I 4. */
 enum { S3_LTE_NAS_REPLY_BYTES = 32 };
 
-/* APN for the ESM Information Response (TS 24.301 6.6.1.3), dotted labels. Empty: omitted, the network applies
- * the default APN. At most 14 characters (S3_LTE_NAS_REPLY_BYTES). */
+/* Default APN for a local SoftSIM profile (TS 24.301 6.6.1.3), dotted labels, at most 14 characters. Empty:
+ * omitted, the network applies its default APN. A Remote SIM always uses the empty network default. */
+#include "sdkconfig.h"
 #ifndef S3_LTE_NAS_APN
+#if defined(CONFIG_LTE_NAS_APN)
+#define S3_LTE_NAS_APN CONFIG_LTE_NAS_APN
+#else
 #define S3_LTE_NAS_APN ""
+#endif
 #endif
 
 /* Nonzero: the ESM Information Response asks for the IPv4 DNS server (PCO container 0x000d). */
@@ -88,8 +117,34 @@ enum { S3_LTE_NAS_REPLY_BYTES = 32 };
 #define S3_LTE_NAS_PCO_DNS 1
 #endif
 
-/* EMM causes for an Authentication Failure. */
+/* Dotted APN labels (TS 23.003 9.1): 1..14 ASCII letters/digits/hyphen labels, no empty labels, empty string
+ * means the network default. */
+static inline bool s3_lte_nas_apn_valid(const char *apn)
+{
+	unsigned int len = 0, label = 0;
+
+	if (!apn) return false;
+	for (; *apn; apn++) {
+		const char c = *apn;
+
+		if (c == '.') {
+			if (label == 0) return false;
+			label = 0;
+		} else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			   (c >= '0' && c <= '9') || c == '-') {
+			label++;
+		} else {
+			return false;
+		}
+		if (++len > S3_LTE_NAS_APN_MAX) return false;
+	}
+	return label != 0 || len == 0;
+}
+
+/* EMM causes (TS 24.301 table 9.9.3.9). */
 enum {
+	S3_LTE_EMM_CAUSE_NO_SUITABLE_CELLS = 15,	/* No suitable cells in tracking area */
+	/* EMM causes for an Authentication Failure. */
 	S3_LTE_EMM_CAUSE_MAC_FAILURE = 20,
 	S3_LTE_EMM_CAUSE_SYNCH_FAILURE = 21,
 	S3_LTE_EMM_CAUSE_NON_EPS_AUTH = 26,	/* AMF separation bit clear. */
@@ -125,10 +180,21 @@ struct s3_lte_nas_dl {
 	uint8_t smc_ksi;	/* NAS key set identifier of the SMC. */
 	uint8_t imeisv_request;	/* IMEISV request IE value (1: requested). */
 	const uint8_t *ue_caps;	/* Replayed UE security capabilities (EEA, EIA first). */
+	uint8_t replayed_eea, replayed_eia;	/* Copies of ue_caps[0..1], valid after nas_pdu is wiped. */
 	uint8_t sqn;		/* NAS sequence number of a protected message. */
 	uint8_t integrity;	/* enum s3_lte_nas_integrity */
 	uint8_t cause;		/* Security Mode Reject cause sent, or 0. */
 };
+
+/* A reject is terminal/logged only when it is a plain NAS message (security header 0) or a security-protected
+ * message whose NAS MAC verified. Type 1/3 parse the inner type before MAC verification, so a tampered reject
+ * leaves msg.type=0x44 with MAC_FAIL/cause 0 and must not stop the session. */
+static inline bool s3_lte_nas_reject_verified(const struct s3_lte_nas_dl *msg)
+{
+	if (!msg || (msg->type != S3_LTE_EMM_ATTACH_REJECT &&
+		     msg->type != S3_LTE_ESM_PDN_CONNECTIVITY_REJECT)) return false;
+	return msg->security == 0 || msg->integrity == S3_LTE_NAS_MAC_OK;
+}
 
 /* Parse a downlink EMM message (protected ones by inner type, unverified). Returns 0, -EBADMSG or
  * -EPROTONOSUPPORT (not EMM). */
@@ -200,13 +266,14 @@ const struct s3_lte_ded *s3_softsim_ded(void);
 int s3_lte_nas_attach_complete(const struct s3_lte_bearer *bearer, uint8_t *out, size_t capacity);
 
 /* Answer a DL NAS message with the SoftSIM and NAS security context (sec may be NULL); the reply goes to reply,
- * *auth gets enum s3_lte_nas_auth. Handles Authentication, SMC, protected messages, ESM Information Request
- * and Attach Accept/Reject (cause in msg->cause). Returns the NAS length, 0 none, or -errno. */
+ * *auth gets enum s3_lte_nas_auth. apn is the active APN for an ESM Information Response (empty: omit the APN
+ * IE). Handles Authentication, SMC, protected messages, ESM Information Request, Attach Accept/Reject and
+ * standalone ESM PDN Reject (cause in msg->cause). Returns the NAS length, 0 none, or -errno. */
 int s3_lte_nas_answer_sec(const uint8_t *nas, size_t size,
 			  const struct s3_softsim_profile *profile,
 			  struct s3_softsim_sequence *sequence, struct s3_lte_nas_sec *sec,
-			  struct s3_lte_bearer *bearer, struct s3_lte_nas_dl *msg, uint8_t *auth,
-			  uint8_t *reply, size_t capacity);
+			  const char *apn, struct s3_lte_bearer *bearer, struct s3_lte_nas_dl *msg,
+			  uint8_t *auth, uint8_t *reply, size_t capacity);
 
 /* SRB1 session: RRC and NAS from RRC connection setup to the default bearer */
 
@@ -261,9 +328,10 @@ struct s3_lte_srb1_session {
 	uint8_t followup_kind, followup_srb, followup_sn, followup_size;
 	uint8_t followup[S3_LTE_SRB_FOLLOWUP_BYTES];
 	uint8_t nas_pdu[S3_LTE_NAS_SEC_PLAIN_BYTES];	/* Aligned copy of a DL NAS PDU */
+	char apn[S3_LTE_NAS_APN_MAX + 1];		/* Active APN for a protected ESM Information Response */
 };
 
-/* A new RRC connection: all cleared, UL SRB1 COUNT starts at 1. nas.sn_id, nas.ue_eea/ue_eia, srb2_tx stay. */
+/* A new RRC connection: all cleared (including apn), UL SRB1 COUNT starts at 1. nas.sn_id, nas.ue_eea/ue_eia, srb2_tx stay. */
 void s3_lte_srb1_session_start(struct s3_lte_srb1_session *s);
 
 /* Answer one received SRB1 PDCP PDU (deciphered in place): DLInformationTransfer (NAS), SecurityModeCommand

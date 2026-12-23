@@ -36,6 +36,7 @@ struct pie_pack_job {
   const int32_t *ctl;
 };
 void pie_pack_core(const struct pie_pack_job *job);
+void pie_copy_words(uint32_t *dst, const uint32_t *src, size_t words);
 
 void pie_power_core(const int16_t *x, unsigned n4, unsigned sar, int16_t max_out[8]);
 

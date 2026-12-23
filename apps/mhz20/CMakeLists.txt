@@ -24,4 +24,4 @@ project(mhz20)
 
 # The UE capability names the band of this cell (lte_ue's default is band 1, the 10 MHz cell's).
 idf_component_get_property(lte_ue_lib lte_ue COMPONENT_LIB)
-target_compile_definitions(${lte_ue_lib} PRIVATE S3_LTE_UE_BAND=7)
+target_compile_definitions(${lte_ue_lib} PRIVATE S3_LTE_UE_BAND=1)

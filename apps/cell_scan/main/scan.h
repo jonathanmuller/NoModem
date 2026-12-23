@@ -25,6 +25,12 @@ struct cell {
 	float signal_db, snr_db, cfo_hz, sss;
 	uint64_t t_pss;		/* cycle count at the PSS's useful part (subframe sf) */
 	int nprb, ports, sfn;	/* nprb 0: no MIB */
+	int phich_res, phich_ext; /* from the MIB */
+	unsigned si_period_frames, si_window_ms, si_tag;
+	bool sib2;
+	int prach_root, prach_zcz, prach_index, prach_rb, prach_high_speed;
+	int pucch_delta_shift, pucch_cqi_prbs, pucch_cs, n1pucch;
+	int ra_group_a_preambles, ra_contention_timer, ra_max_msg3_tx, ra_pusch_ref_nondefault, ra_extended_ul_cp;
 	int32_t ppb;		/* the crystal value this cell gives (with a MIB) */
 	bool xtal_ok;		/* ppb from the CRS sync (precise), not only the PSS */
 	bool weak;		/* a weak SSS: kept only with a MIB */

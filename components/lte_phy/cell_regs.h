@@ -16,5 +16,5 @@ extern int cell_regs_pci;	/* the PCI the tables are for, -1 before the first bui
 /* The tables of any cell: per CFI the REGs in PDCCH order (12 nprb * symbol + first RE) at out[(cfi - 1) * max],
  * their counts (whole CCEs) in nout. 0 or -1. */
 int cell_regs_make(int pci, int phich_res, bool phich_ext, int ports, int nprb, uint16_t *out, int max,
-		   uint16_t nout[3]);
+		   uint16_t nout[3], uint16_t (*phich_out)[3], int *phich_groups);
 #endif

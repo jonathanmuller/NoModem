@@ -50,6 +50,16 @@ menu "LTE cell and board"
         string "Folder of the cell's tables, in the repository (empty: the example cell's)"
         default ""
 
+    config LTE_NAS_APN
+        string "Default APN for a SoftSIM attach (empty: network default)"
+        default ""
+        help
+            Dotted APN labels (at most 14 ASCII letters, digits or hyphens) for a local SoftSIM profile.
+            When set, the SoftSIM attach request sets the ESM information transfer flag and the ESM
+            Information Response carries this APN (or the runtime `sim apn` override). Empty omits the
+            APN IE and lets the network apply its default APN. A Remote SIM (physical USIM proxy) always
+            uses the network default and never this value.
+
     config LTE_BOARD_XTAL_PPB
         int "Board: crystal correction (parts per billion, 0: auto)"
         default 0

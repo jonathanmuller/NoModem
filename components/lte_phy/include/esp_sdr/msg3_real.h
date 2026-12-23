@@ -43,6 +43,9 @@ int esp_sdr_pusch_block_size(const struct esp_sdr_pusch_allocation *grant);
 int esp_sdr_pusch_encode_staged(const struct esp_sdr_pusch_allocation *grant,
 			       const uint8_t *mac_pdu, size_t mac_size);
 
+/* Extra uplink subcarrier shift of the 50 PRB renderer's grid (half a PRB = 6 subcarriers for 75 PRB cells). */
+void msg3_real_set_ul_subcarrier_shift(int subcarriers);
+void msg3_real_set_dmrs_config(bool group_hopping, uint32_t delta_ss, bool sequence_hopping, uint32_t cyclic_shift);
 int msg3_real_prepare_rach_request(const uint8_t *ccch);
 int msg3_real_encode_request(const struct esp_sdr_pusch_allocation *grant, const uint8_t *ccch);
 /* Warm the slot-dependent pilots before the RAR arrives. */

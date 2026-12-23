@@ -12,8 +12,12 @@ struct s3_lte_attach_request {
 	uint8_t plmn_index;
 	uint8_t eea_algorithms;
 	uint8_t eia_algorithms;
+	/* APN for the attach: NULL or empty means the network default (no APN IE, no EIT flag with pdn_pco=true);
+	 * non-empty (at most S3_LTE_NAS_APN_MAX dotted labels) takes the ESM Information Response path. */
+	const char *apn;
 	/* false: ESM information transfer flag set, DNS PCO goes in the ESM Information Response (TS 24.301 6.6.1.2);
-	 * true: DNS PCO in the PDN Connectivity Request itself (5 more bytes, one round trip fewer). */
+	 * true: DNS PCO in the PDN Connectivity Request itself (5 more bytes, one round trip fewer) unless an APN
+	 * is set, which always takes the ESM Information Response path. */
 	bool pdn_pco;
 };
 
@@ -46,6 +50,7 @@ struct s3_lte_srb1_tb {
 	uint8_t owed : 1;
 	uint8_t stale : 1;	/* s3_lte_srb1_drop_padding: a dropped padding block's NDI, nothing stored */
 	uint8_t phr : 7;	/* a control block carrying tx->phr (PH index + 1), 0 none */
+	bool phich_nack;	/* the last PHICH for this block read NACK: no later NDI toggle is its ACK */
 };
 
 enum { S3_LTE_SRB1_CONTROL_BYTES = 8 };
@@ -146,6 +151,14 @@ static inline bool s3_lte_srb1_grant_has_tb(unsigned mcs, bool cqi_request, unsi
  * S3_LTE_SRB1_RV_NONADAPTIVE (continues the RV order, TS 36.321 5.4.2.2); a new TB starts at RV 0. */
 int s3_lte_srb1_prepare(const struct s3_lte_srb1_tx *tx, unsigned process, unsigned ndi,
 		       int dci_rv, uint8_t *mac, size_t size, struct s3_lte_srb1_tb *block);
+/* Match check for a staged frame: post-auth a changed grant shape on an unconfirmed retransmission may
+ * restage the owed RLC PDU under its SN with the staged NDI; pre-auth keeps the original NDI. */
+int s3_lte_srb1_prepare_match(const struct s3_lte_srb1_tx *tx, unsigned process, unsigned ndi,
+			      int dci_rv, bool allow_toggle, unsigned staged_ndi,
+			      uint8_t *mac, size_t size, struct s3_lte_srb1_tb *block);
+/* A changed-size alternate-NDI fallback must not replace an unconfirmed data HARQ slot with control/pad. */
+bool s3_lte_srb1_replacement_blocked(const struct s3_lte_srb1_tx *tx, unsigned process,
+				     const struct s3_lte_srb1_tb *block);
 /* Bytes waiting on tx and, in *bsr, the short BSR for them. */
 uint16_t s3_lte_srb1_pending(const struct s3_lte_srb1_tx *tx, uint8_t *bsr);
 
@@ -209,7 +222,7 @@ void s3_lte_srb1_transmitted(struct s3_lte_srb1_tx *tx, unsigned process,
 void s3_lte_srb1_feedback(struct s3_lte_srb1_tx *tx, unsigned process, int ack);
 
 /* Record the NDI of any DCI for the process. The DCI outranks PHICH (TS 36.321 5.4.2.1): the same NDI after
- * an ACK withdraws it. Returns 1 if an ACK was withdrawn. */
+ * an ACK withdraws it and marks a data block owed for cross-process re-offer. Returns 1 if an ACK was withdrawn. */
 int s3_lte_srb1_grant(struct s3_lte_srb1_tx *tx, unsigned process, unsigned ndi);
 
 /* Queue the next SRB1 PDCP PDU once the previous one is delivered (-EBUSY otherwise); RLC SNs continue. */
@@ -237,6 +250,8 @@ size_t s3_lte_srb1_owed_bytes(const struct s3_lte_srb1_tx *tx);
 /* The eNodeB has every submitted byte: mark all blocks ACKed so the next PDU can be queued. -EBUSY while bytes
  * are unsubmitted. */
 int s3_lte_srb1_delivered(struct s3_lte_srb1_tx *tx);
+/* True while a sent non-control data HARQ TB is still unacknowledged: not yet proven delivered. */
+bool s3_lte_srb1_ack_pending(const struct s3_lte_srb1_tx *tx);
 
 /* Send an RLC control PDU in the next new TB, in a block of its own: [BSR] + control PDU + padding. */
 int s3_lte_srb1_control(struct s3_lte_srb1_tx *tx, const uint8_t *pdu, size_t size);

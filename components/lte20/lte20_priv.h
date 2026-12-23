@@ -61,7 +61,7 @@ struct l20_mem {
 	const int16_t *rs_groups;
 	const int32_t *rs_step;
 };
-#define L20_TRACE_BYTES (116 * 64)
+#define L20_TRACE_BYTES (120 * 64)
 /* Work memory of the any-cell builds (the scanner, short of internal RAM): PSRAM when the board has it, else
  * internal; other builds internal only. 16-byte aligned; free with free(). */
 void *l20_alloc(size_t n);

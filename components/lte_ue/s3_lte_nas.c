@@ -58,6 +58,8 @@ int s3_lte_nas_parse(const uint8_t *nas, size_t size, struct s3_lte_nas_dl *msg)
 		msg->eia = plain[2] & 0x07U;
 		msg->smc_ksi = plain[3] & 0x0fU;
 		msg->ue_caps = plain + 5;
+		msg->replayed_eea = plain[5];
+		msg->replayed_eia = plain[6];
 		for (size_t at = 5U + plain[4]; at < size;) {
 			uint8_t iei = plain[at];
 			if ((iei & 0xf0U) == imeisv_request_iei) {
@@ -161,8 +163,11 @@ int s3_lte_nas_handle_dl(const uint8_t *nas, size_t size,
 	rc = s3_softsim_authenticate(profile, sequence, msg->rand, msg->autn, response);
 	switch (rc) {
 	case 0:
-		return s3_lte_nas_auth_response(response->res, sizeof(response->res), out,
-						capacity);
+		return s3_lte_nas_auth_response(response->res,
+						response->res_len ? response->res_len : sizeof(response->res),
+						out, capacity);
+	case -EINPROGRESS:
+		return -EINPROGRESS;
 	case -EAGAIN:
 		return s3_lte_nas_auth_failure(S3_LTE_EMM_CAUSE_SYNCH_FAILURE, response->auts,
 					       out, capacity);
@@ -266,17 +271,21 @@ int s3_lte_nas_security_mode(struct s3_lte_nas_sec *sec, const uint8_t *nas, siz
 	return rc;
 }
 
-/* Plain ESM Information Response (TS 24.301 8.3.14) with the APN and DNS PCO. Returns its length or -errno. */
-static int s3_lte_nas_esm_information_response(uint8_t pti, uint8_t *out, size_t capacity)
+/* Plain ESM Information Response (TS 24.301 8.3.14) with an optional APN and DNS PCO. Returns its length or
+ * -errno. apn NULL or empty omits the APN IE (network default). */
+static int s3_lte_nas_esm_information_response(const char *apn, uint8_t pti, uint8_t *out,
+						 size_t capacity)
 {
-	static const char apn[] = S3_LTE_NAS_APN;
+	if (!apn) apn = "";
+	if (!s3_lte_nas_apn_valid(apn)) return -EINVAL;
+	const size_t apn_len = strnlen(apn, S3_LTE_NAS_APN_MAX + 1);
 	/* Header 6 + ESM 3 + APN IE + PCO 6 within S3_LTE_NAS_REPLY_BYTES. */
-	_Static_assert(6 + 3 + (sizeof(apn) > 1 ? 2 + sizeof(apn) : 0) + 6 <= S3_LTE_NAS_REPLY_BYTES,
-		       "S3_LTE_NAS_APN too long for the SRB1 reply PDU");
+	_Static_assert(6 + 3 + (2 + S3_LTE_NAS_APN_MAX + 1) + 6 <= S3_LTE_NAS_REPLY_BYTES,
+		       "S3_LTE_NAS_APN_MAX too long for the SRB1 reply PDU");
 	/* PCO (TS 24.008 10.5.6.3): PPP config protocol, DNS server IPv4 request. */
 	static const uint8_t pco_dns[] = {pco_iei, 4, 0x80, 0x00, 0x0d, 0x00};
-	size_t apn_ie = sizeof(apn) > 1 ? 2 + sizeof(apn) : 0; /* IEI, length, labels. */
-	size_t size = 3 + apn_ie + (S3_LTE_NAS_PCO_DNS ? sizeof(pco_dns) : 0);
+	const size_t apn_ie = apn_len ? 3 + apn_len : 0; /* IEI, length, one length octet per label + labels. */
+	const size_t size = 3 + apn_ie + (S3_LTE_NAS_PCO_DNS ? sizeof(pco_dns) : 0);
 	if (!out) return -EINVAL;
 	if (capacity < size) return -ENOSPC;
 	size_t n = 0;
@@ -286,7 +295,7 @@ static int s3_lte_nas_esm_information_response(uint8_t pti, uint8_t *out, size_t
 	if (apn_ie) {
 		/* TS 23.003 9.1: each dot-separated label gets a length octet. */
 		out[n++] = apn_iei;
-		out[n++] = sizeof(apn);
+		const size_t len_at = n++;
 		size_t label = n++;
 		for (const char *c = apn; *c; c++) {
 			if (*c == '.') {
@@ -297,6 +306,7 @@ static int s3_lte_nas_esm_information_response(uint8_t pti, uint8_t *out, size_t
 			}
 		}
 		out[label] = (uint8_t)(n - label - 1);
+		out[len_at] = (uint8_t)(n - len_at - 1);
 	}
 	if (S3_LTE_NAS_PCO_DNS) {
 		memcpy(out + n, pco_dns, sizeof(pco_dns));
@@ -401,12 +411,21 @@ int s3_lte_nas_attach_complete(const struct s3_lte_bearer *bearer, uint8_t *out,
 int s3_lte_nas_answer_sec(const uint8_t *nas, size_t size,
 			  const struct s3_softsim_profile *profile,
 			  struct s3_softsim_sequence *sequence, struct s3_lte_nas_sec *sec,
-			  struct s3_lte_bearer *bearer, struct s3_lte_nas_dl *msg, uint8_t *auth,
-			  uint8_t *reply, size_t capacity)
+			  const char *apn, struct s3_lte_bearer *bearer, struct s3_lte_nas_dl *msg,
+			  uint8_t *auth, uint8_t *reply, size_t capacity)
 {
 	struct s3_softsim_response response;
 	if (!nas || !msg || !reply) return -EINVAL;
 	int n = s3_lte_nas_parse(nas, size, msg);
+	if (n == -EPROTONOSUPPORT && size >= 4 && nas[0] == esm_discriminator &&
+	    nas[2] == S3_LTE_ESM_PDN_CONNECTIVITY_REJECT) {
+		/* Plain standalone ESM PDN Connectivity Reject, unciphered inside DLInformationTransfer: EPD 0x02
+		 * and EPS bearer identity "no bearer assigned" (0, TS 24.301 6.3.2/7.3.2). Protected NAS always uses
+		 * EPD 0x07 (TS 24.301 9.2), so this path cannot accept a protected reject without MAC verification. */
+		msg->type = nas[2];
+		msg->cause = nas[3];
+		return 0;
+	}
 	if (n) return n;
 
 	/* Other protected messages: verify (and decipher), then handle as plain. */
@@ -441,10 +460,13 @@ int s3_lte_nas_answer_sec(const uint8_t *nas, size_t size,
 			msg->integrity = integrity;
 			if (esm && msg->type == S3_LTE_ESM_INFORMATION_REQUEST) {
 				/* Same PTI, bearer 0, ciphered like the request; built in sec->plain. */
-				n = s3_lte_nas_esm_information_response(body[1], sec->plain,
+				n = s3_lte_nas_esm_information_response(apn, body[1], sec->plain,
 									 sizeof(sec->plain));
 				if (n > 0) n = s3_lte_nas_protect(sec, 2, sec->plain, (size_t)n, reply, capacity);
 				if (n > 0 && auth) *auth = S3_LTE_NAS_ESM_INFO_RESPONSE;
+			} else if (esm && msg->type == S3_LTE_ESM_PDN_CONNECTIVITY_REJECT) {
+				msg->cause = body_size >= 4 ? body[3] : 0;
+				n = 0;
 			} else if (n == 0 && msg->type == S3_LTE_EMM_ATTACH_ACCEPT) {
 				n = bearer ? s3_lte_nas_attach_accept(body, body_size, bearer) : -ENOTSUP;
 				if (n == 0) n = s3_lte_nas_attach_complete(bearer, sec->plain, sizeof(sec->plain));
@@ -511,6 +533,7 @@ static uint8_t reply_kind(uint8_t auth)
 
 void s3_lte_srb1_session_start(struct s3_lte_srb1_session *s)
 {
+	wipe(s->apn, sizeof(s->apn));
 	s3_lte_nas_sec_clear(&s->nas);
 	s3_lte_as_sec_clear(&s->as);
 	wipe(&s->bearer, sizeof(s->bearer));
@@ -681,7 +704,7 @@ static int rrc_reconfiguration(struct s3_lte_srb1_session *s,
 	if (length <= 0) return n;
 	uint8_t reply[S3_LTE_NAS_REPLY_BYTES], code = 0xff;
 	int m = s3_lte_nas_answer_sec(s->nas_pdu, (size_t)length, profile, sequence, &s->nas,
-				      &s->bearer, msg, &code, reply, sizeof(reply));
+				      s->apn, &s->bearer, msg, &code, reply, sizeof(reply));
 	if (auth) *auth = code;
 	if (m > 0) {
 		m = ul_nas(s, reply, (size_t)m, &s->followup_sn, &s->followup_srb, s->followup,
@@ -727,6 +750,7 @@ int s3_lte_srb1_answer(struct s3_lte_srb1_session *s, const struct s3_softsim_pr
 		return nas;
 	}
 	ev->rrc = (int8_t)header.message;
+	const uint32_t prev_dl_count = s->dl_count;
 	s->dl_count = count + 1U;
 
 	int n;
@@ -740,7 +764,7 @@ int s3_lte_srb1_answer(struct s3_lte_srb1_session *s, const struct s3_softsim_pr
 		uint8_t reply[S3_LTE_NAS_REPLY_BYTES];
 		ev->nas = 1;
 		n = s3_lte_nas_answer_sec(s->nas_pdu, (size_t)nas, profile, sequence, &s->nas,
-					  &s->bearer, msg, &code, reply, sizeof(reply));
+					  s->apn, &s->bearer, msg, &code, reply, sizeof(reply));
 		if (n > 0) {
 			ev->reply = reply_kind(code);
 			n = ul_nas(s, reply, (size_t)n, &ev->ul_sn, &ev->srb, out, capacity);
@@ -774,6 +798,7 @@ int s3_lte_srb1_answer(struct s3_lte_srb1_session *s, const struct s3_softsim_pr
 		n = -ENOTSUP;
 		break;
 	}
+	if (n == -EINPROGRESS) s->dl_count = prev_dl_count;
 	if (auth && code != 0xff) *auth = code;
 	wipe(s->nas_pdu, sizeof(s->nas_pdu));
 	if (n <= 0) ev->reply = S3_LTE_REPLY_NONE;

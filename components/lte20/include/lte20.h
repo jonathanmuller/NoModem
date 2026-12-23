@@ -19,10 +19,37 @@ extern "C" {
 /* The 20 MHz cell (menuconfig "LTE 20 MHz cell"), the values the code cannot read from the cell before it
  * needs them (its SIB2). */
 enum {
-	LTE20_DL_MHZ = CONFIG_LTE20_CELL_DL_MHZ,
-	LTE20_UL_MHZ = CONFIG_LTE20_CELL_UL_MHZ,
+	LTE20_DL_KHZ = CONFIG_LTE20_CELL_DL_MHZ * 1000 + CONFIG_LTE20_CELL_DL_FRAC_KHZ,
+	LTE20_UL_KHZ = CONFIG_LTE20_CELL_UL_MHZ * 1000 + CONFIG_LTE20_CELL_UL_FRAC_KHZ,
+	LTE20_DL_MHZ = (LTE20_DL_KHZ + 500) / 1000,
+	LTE20_UL_MHZ = (LTE20_UL_KHZ + 500) / 1000,
+	LTE20_DL_FRAC_KHZ = CONFIG_LTE20_CELL_DL_FRAC_KHZ,
+	LTE20_UL_FRAC_KHZ = CONFIG_LTE20_CELL_UL_FRAC_KHZ,
 	LTE20_PCI = CONFIG_LTE20_CELL_PCI,
 	LTE20_NPRB = 100,
+	LTE20_PORTS = CONFIG_LTE20_CELL_PORTS,
+	LTE20_PHICH_RES = CONFIG_LTE20_CELL_PHICH_RES,
+#ifdef CONFIG_LTE20_CELL_PHICH_EXT
+	LTE20_PHICH_EXT = 1,
+#else
+	LTE20_PHICH_EXT = 0,
+#endif
+	LTE20_PRACH_ROOT = CONFIG_LTE20_CELL_PRACH_ROOT,
+	LTE20_PRACH_ZCZ = CONFIG_LTE20_CELL_PRACH_ZCZ,
+	LTE20_PRACH_INDEX = CONFIG_LTE20_CELL_PRACH_INDEX,
+	LTE20_PRACH_FORMAT = CONFIG_LTE20_CELL_PRACH_FORMAT,
+	LTE20_DMRS_DELTA_SS = CONFIG_LTE20_CELL_DMRS_DELTA_SS,
+	LTE20_DMRS_CYCLIC_SHIFT = CONFIG_LTE20_CELL_DMRS_CYCLIC_SHIFT,
+#ifdef CONFIG_LTE20_CELL_DMRS_GROUP_HOPPING
+	LTE20_DMRS_GROUP_HOPPING = 1,
+#else
+	LTE20_DMRS_GROUP_HOPPING = 0,
+#endif
+#ifdef CONFIG_LTE20_CELL_DMRS_SEQ_HOPPING
+	LTE20_DMRS_SEQ_HOPPING = 1,
+#else
+	LTE20_DMRS_SEQ_HOPPING = 0,
+#endif
 	/* SIB2 values (the PRACH waveform in flash, prach20.bin, is made for the cell's root and zone, config 3). */
 	LTE20_PRACH_RB = CONFIG_LTE20_CELL_PRACH_RB,
 	LTE20_NRB_CQI = CONFIG_LTE20_CELL_NRB_CQI,
@@ -33,7 +60,8 @@ enum {
 	LTE20_RENDER_OFFSET = (LTE20_NPRB - LTE20_RENDER_PRB) / 2,
 	/* PRACH: the LO sits 7 MHz under the carrier (0.2 MHz from a preamble at RB 7). The waveform is made for
 	 * 50 PRB / RB 7 (2.7 MHz under the carrier): on 100 PRB that place is RB 7 + 25. */
-	LTE20_PRACH_LO_MHZ = LTE20_UL_MHZ - 7,
+	LTE20_PRACH_LO_KHZ = LTE20_UL_KHZ - 7000,
+	LTE20_PRACH_LO_MHZ = (LTE20_PRACH_LO_KHZ + 500) / 1000,
 	LTE20_PRACH_FIXTURE_RB = 7 + LTE20_RENDER_OFFSET,
 };
 
@@ -52,12 +80,20 @@ enum {
  * and duration, and its width: 75 (15 MHz) or 100 PRB, on the same 30.72 MS/s grid. Makes its REG tables. Other
  * builds take only LTE20_PCI, 2 ports, 100 PRB. 0, -EINVAL, -ENOTSUP, -ENOMEM. */
 int lte20_cell_set(int pci, int ports, int phich_res, bool phich_ext, int nprb);
+int lte20_cell_prbs(void);
+int lte20_cell_ports(void);
+int lte20_cell_pci(void);
+int lte20_cell_offset_prb(void);
+int lte20_render_prbs(void);
 
 /* One-time tables (FFT twiddles, bin map) and the work buffers: about 31 KB of heap. 0 or -ENOMEM. */
 int lte20_init(void);
 
+/* Set esp_sdr_fofs_khz for the fractional part of a tune to kHz (before esp_sdr_set_freq / TX on that MHz). */
+void lte20_set_fofs(uint32_t khz);
+
 /* What lte20_control() looks for. */
-#define LTE20_WANT_DL 0x1U    /* DCI 1A for rnti (SI/P/RA-RNTI: common space; else UE space too) */
+#define LTE20_WANT_DL 0x1U    /* DCI 1A/2/2A for rnti (SI/P/RA-RNTI: common space; else UE space too) */
 #define LTE20_WANT_UL 0x2U    /* DCI 0 for rnti (C-RNTI or temporary C-RNTI) */
 #define LTE20_WANT_PHICH 0x4U /* PHICH for (phich_prb, phich_dmrs) */
 #define LTE20_WANT_FAST 0x8U  /* the UE space before the common space, wide candidates first */
@@ -69,10 +105,10 @@ struct lte20_dl_grant {
 	uint8_t mcs, rv, ndi, harq, tpc;
 	uint8_t modulation;       /* bits per symbol: 2, 4, 6 */
 	uint16_t tbs;             /* transport block bits, without the CRC; 0: MCS 29..31, the block's first DCI tells */
-	uint8_t format;           /* 1: DCI 1A; 2: DCI 2 with one transport block */
-	uint8_t precoding;        /* DCI 2 precoding information: 0 transmit diversity, 1..4 one layer (1, 1), (1, -1),
-				   * (1, j), (1, -j); DCI 1A: 0 */
-	bool unsupported;         /* DCI 2 with two transport blocks or a precoding from the UE's report */
+	uint8_t format;           /* 1: DCI 1A; 2: DCI 2 (TM4, one TB); 3: DCI 2A (TM3, one TB) */
+	uint8_t precoding;        /* 2 ports DCI 2: 0 transmit diversity, 1..4 one-layer weights; 4 ports DCI 2:
+				   * 0 transmit diversity, 1..16 one-layer TPMI 0..15; supported DCI 2A/1A: 0 */
+	bool unsupported;         /* two TBs, or a DCI 2/2A precoding this receiver cannot decode */
 	uint32_t prb[4];          /* the allocation: bit (p % 32) of prb[p / 32] */
 };
 
@@ -90,6 +126,7 @@ struct lte20_control {
 	int8_t phich;         /* 1 ACK, 0 NACK, -1 not asked or not decodable */
 	bool order;           /* a PDCCH order (DCI 1A, RIV all ones) for rnti: random access; not a block (dl_found
 			       * false) */
+	uint8_t dl_crc;       /* bit0/1/2: DCI 0/1A, DCI 2, DCI 2A CRC matched rnti (diagnostic) */
 	float pcfich_quality; /* 0..1 */
 	float phich_corr;
 	float snr_db;         /* CRS SNR of symbol 0 */

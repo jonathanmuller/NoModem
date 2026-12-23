@@ -7,6 +7,7 @@
  */
 
 #include <errno.h>
+#include <string.h>
 
 #include "esp_sdr_priv.h"
 
@@ -200,7 +201,7 @@ void esp_sdr_rx_span_copy(const struct esp_sdr_rx_span *span, size_t from, size_
 			continue;
 		}
 		n = MIN(n - from, count);
-		for (size_t j = 0; j < n; j++) out[j] = span->seg[s].words[from + j];
+		memcpy(out, &span->seg[s].words[from], n * sizeof(uint32_t));
 		out += n;
 		count -= n;
 		from = 0;

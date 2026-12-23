@@ -56,7 +56,11 @@ static int ue_start(void)
 	}
 	int ret = sdr_phy_worker_start_on(1 - LTE_RADIO_CORE);
 
-	if (ret == 0) ret = lte20_init(); /* lte20's memory, taken at boot */
+	if (ret == 0) {
+		esp_sdr_dl_set_ports(LTE20_PORTS);
+		(void)esp_sdr_cell_regs_build(LTE20_PCI, LTE20_PHICH_RES, LTE20_PHICH_EXT, LTE20_PORTS);
+		ret = lte20_cell_set(LTE20_PCI, LTE20_PORTS, LTE20_PHICH_RES, LTE20_PHICH_EXT, CONFIG_LTE20_CELL_NPRB);
+	}
 	if (ret != 0) con_print("mhz20: PHY start failed (%d)", ret);
 	return ret;
 }
@@ -86,8 +90,8 @@ void app_main(void)
 	}
 }
 
-/* ---- The lab console: version, heap, reset, softsim load <n> | status | clear, a20 attach [n] [gain] [window_ms]
- * i-am-cabled (attach20.c). ---- */
+/* ---- The lab console: version, heap, reset, softsim load <n> | status | clear, remote imsi <imsi> | status | off,
+ * sim status | apn <name|default>, a20 attach [n] [gain] [window_ms] i-am-cabled (attach20.c). ---- */
 
 static char print_buf[1024]; /* one formatted print; longer ones take sdr_console's heap path */
 
@@ -130,6 +134,11 @@ static const char *sim_clear(void)
 	return "SoftSIM profile empty";
 }
 
+static bool softsim_loaded(void)
+{
+	return s3_softsim_mode() == S3_SIM_SOFTSIM;
+}
+
 /* heap; a20 attach [n] [gain] [window_ms] i-am-cabled: the last word confirms the board is on the cabled link. */
 static bool run(char **w, int n)
 {
@@ -138,6 +147,39 @@ static bool run(char **w, int n)
 			  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
 			  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
 			  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+		return true;
+	}
+	if (n == 3 && !strcmp(w[0], "remote") && !strcmp(w[1], "imsi")) {
+		if (s3_softsim_install_remote(w[2], strlen(w[2])) != 0) con_print("Remote SIM rejected");
+		else con_print("Remote SIM ready");
+		return true;
+	}
+	if (n == 2 && !strcmp(w[0], "remote") && !strcmp(w[1], "status")) {
+		con_print(s3_softsim_remote_active() ? "Remote SIM active" : "Remote SIM off");
+		return true;
+	}
+	if (n == 2 && !strcmp(w[0], "remote") && !strcmp(w[1], "off")) {
+		if (s3_softsim_remote_off() != 0) con_print("Remote SIM off (SoftSIM active)");
+		else con_print("Remote SIM off");
+		return true;
+	}
+	if (n == 2 && !strcmp(w[0], "sim") && !strcmp(w[1], "status")) {
+		const enum s3_sim_mode mode = s3_softsim_mode();
+		const char *apn = s3_softsim_apn();
+
+		con_print("SIM mode %s apn %s",
+			  mode == S3_SIM_SOFTSIM ? "softsim" : mode == S3_SIM_REMOTE ? "remote" : "none",
+			  apn[0] ? apn : "default");
+		return true;
+	}
+	if (n == 3 && !strcmp(w[0], "sim") && !strcmp(w[1], "apn")) {
+		if (s3_softsim_set_apn(strcmp(w[2], "default") == 0 ? NULL : w[2]) != 0) {
+			con_print("SIM APN rejected");
+		} else {
+			const char *apn = s3_softsim_apn();
+
+			con_print("SIM APN %s", apn[0] ? apn : "default");
+		}
 		return true;
 	}
 	if (n < 2 || strcmp(w[0], "a20") != 0 || strcmp(w[1], "attach") != 0) return false;
@@ -155,5 +197,5 @@ static bool run(char **w, int n)
 
 const struct lab_shell mhz20_shell = {
 	.stamp = mhz20_build_stamp,
-	.sim_install = s3_softsim_install, .sim_loaded = s3_softsim_loaded, .sim_clear = sim_clear, .run = run,
+	.sim_install = s3_softsim_install, .sim_loaded = softsim_loaded, .sim_clear = sim_clear, .run = run,
 };

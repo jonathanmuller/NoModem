@@ -204,7 +204,7 @@ static bool rrc_physical_setup(struct rrc_bits *in, struct esp_sdr_rrc_setup_sr 
   if ((fields & 0x002) && !rrc_read(in, 1)) {
     static const uint8_t codebook_bits[] = {2, 4, 6, 64, 4, 16, 4, 16};
     unsigned codebook = rrc_read(in, 1);
-    rrc_read(in, 3); /* transmissionMode. */
+    sr->transmission_mode = (uint8_t)rrc_read(in, 3); /* transmissionMode. */
     if (codebook) {
       unsigned count = codebook_bits[rrc_read(in, 3)];
       rrc_read(in, count);
@@ -246,6 +246,7 @@ int esp_sdr_msg4_setup_request(const uint8_t *pdu, size_t size, const uint8_t *r
   *sr = (struct esp_sdr_rrc_setup_sr){
     .ta_command = ccch.ta_command,
     .ta_present = ccch.ta_present,
+    .transmission_mode = 0xff,
   };
   return ccch.bytes ? rrc_setup(&ccch, sr) : -ENODATA;
 }

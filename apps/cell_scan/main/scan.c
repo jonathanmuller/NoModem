@@ -223,6 +223,8 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 		c->nprb = mib.nprb;
 		c->ports = mib.ports;
 		c->sfn = mib.sfn;
+		c->phich_res = mib.phich_res;
+		c->phich_ext = mib.phich_ext;
 		esp_sdr_dl_set_ports(mib.ports);
 		if (mib.nprb == 50 && mib.ports != 1 &&
 		    esp_sdr_cell_regs_build(c->pci, mib.phich_res, mib.phich_ext, mib.ports) != 0)
@@ -271,6 +273,54 @@ static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_bu
 	}
 }
 
+/* SIB2 of a 15 or 20 MHz cell: SI message 1 in its window (period/window from SIB1). */
+static void read_sib2_20(struct cell *c, struct lte20_cell *cell)
+{
+	if (!c->si_period_frames || !c->si_window_ms) return;
+	const unsigned period = c->si_period_frames * 10U;
+	const unsigned phase = ((c->si_period_frames - c->sfn % c->si_period_frames) % c->si_period_frames) * 10U;
+	const unsigned window = c->si_window_ms;
+	for (unsigned offset = 0; offset < window && !c->sib2; offset++) {
+		if (offset % 20U == 5U) continue;
+		const uint32_t sf = lte20_rx_next(cell, period, (phase + offset) % period, 5000);
+		struct lte20_control control = {0};
+		uint8_t payload[256];
+		const int len = lte20_rx_block(cell, sf, 0xffff, payload, sizeof(payload), &control);
+		struct esp_sdr_sib2_rach rach;
+		if (len <= 0) continue;
+		if (esp_sdr_sib2_parse(payload, (size_t)len, &rach) != 0) continue;
+		{
+			char hex[2 * 256 + 1];
+			static const char hd[] = "0123456789abcdef";
+			for (int i = 0; i < len && i < 256; i++) {
+				hex[2 * i] = hd[(payload[i] >> 4) & 15];
+				hex[2 * i + 1] = hd[payload[i] & 15];
+			}
+			hex[2 * (len < 256 ? len : 256)] = 0;
+			P("PAYLOAD2 len=%d %s\n", len, hex);
+		}
+		c->sib2 = true;
+		c->prach_root = rach.root;
+		c->prach_zcz = rach.zcz;
+		c->prach_index = rach.prach_index;
+		c->prach_rb = rach.prach_rb;
+		c->prach_high_speed = rach.high_speed;
+		c->pucch_delta_shift = rach.pucch_delta_shift;
+		c->pucch_cqi_prbs = rach.pucch_cqi_prbs;
+		c->pucch_cs = rach.pucch_cs;
+		c->n1pucch = rach.n1pucch;
+		c->ra_group_a_preambles = rach.group_a_preambles;
+		c->ra_contention_timer = rach.contention_timer;
+		c->ra_max_msg3_tx = rach.max_msg3_tx;
+		c->ra_pusch_ref_nondefault = rach.pusch_ref_nondefault;
+		c->ra_extended_ul_cp = rach.extended_ul_cp;
+		P("scan: SIB2 root=%d zcz=%d prachIndex=%d prachRb=%d highSpeed=%d deltaShift=%d nRB-CQI=%d nCS=%d n1PUCCH-AN=%d groupA=%d contentionTimer=%d maxMsg3=%d puschRefNonDefault=%d extUlCp=%d\n",
+		  rach.root, rach.zcz, rach.prach_index, rach.prach_rb, rach.high_speed, rach.pucch_delta_shift,
+		  rach.pucch_cqi_prbs, rach.pucch_cs, rach.n1pucch, rach.group_a_preambles,
+		  rach.contention_timer, rach.max_msg3_tx, rach.pusch_ref_nondefault, rach.extended_ul_cp);
+	}
+}
+
 /* SIB1 of a 15 or 20 MHz cell: lte20's 40 MS/s subframe capture, timed from the MIB's frame (its first capture finds the
  * pipeline offset and the offset left), then its control region and PDSCH. */
 static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo)
@@ -288,6 +338,17 @@ static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo)
 			P("diag   SIB1 20 MHz try %d: %d (CFI %d, PCFICH %.2f, SNR %.1f dB)\n", attempt, len, control.cfi,
 			  control.pcfich_quality, control.snr_db);
 		c->sib1 = len > 0 && sib1_cell(payload, len, &c->si) == 0;
+		if (c->sib1) {
+			struct esp_sdr_sib1_cell si_cell;
+			if (esp_sdr_sib1_parse(payload, len, &si_cell) == 0) {
+				c->si_period_frames = si_cell.si_period_frames;
+				c->si_window_ms = si_cell.si_window_ms;
+				c->si_tag = si_cell.si_value_tag;
+				P("scan: SIB1 schedule period=%u frames window=%u ms tag=%u\n",
+				  c->si_period_frames, c->si_window_ms, c->si_tag);
+				read_sib2_20(c, &cell);
+			}
+		}
 		if (len == -ENOMEM) {
 			c->sib1_no_mem = true;
 			break;
@@ -535,10 +596,14 @@ void scan_print(const struct cell *c, int n)
 		  "\"snr_db\":%.1f", (long)(x->khz / 1000), (long)(x->khz % 1000 / 100), band_of(x),
 		  x->pci, x->layout >= CS_TDD_NORMAL ? "TDD" : "FDD", x->layout % 2 ? "extended" : "normal",
 		  x->signal_db, x->snr_db);
-		if (x->nprb) P(",\"prb\":%d,\"ports\":%d,\"offset_hz\":%.0f,\"xtal_ppb\":%ld", x->nprb, x->ports, x->cfo_hz,
-			       (long)x->ppb);
+		if (x->nprb) P(",\"prb\":%d,\"ports\":%d,\"phich_res\":%d,\"phich_ext\":%d,\"offset_hz\":%.0f,\"xtal_ppb\":%ld",
+			       x->nprb, x->ports, x->phich_res, x->phich_ext, x->cfo_hz, (long)x->ppb);
 		if (x->sib1) P(",\"plmn\":[%s],\"tac\":%u,\"cell_id\":%u,\"barred\":%s", p, x->si.tac, x->si.cell_id,
 			       x->si.barred ? "true" : "false");
+		if (x->sib1) P(",\"si_period\":%u,\"si_window\":%u", x->si_period_frames, x->si_window_ms);
+		if (x->sib2) P(",\"sib2\":{\"root\":%d,\"zcz\":%d,\"prach_index\":%d,\"prach_rb\":%d,\"delta_shift\":%d,\"cqi_prbs\":%d,\"ncs\":%d,\"n1pucch\":%d}",
+			       x->prach_root, x->prach_zcz, x->prach_index, x->prach_rb, x->pucch_delta_shift,
+			       x->pucch_cqi_prbs, x->pucch_cs, x->n1pucch);
 		P("}\n");
 	}
 }

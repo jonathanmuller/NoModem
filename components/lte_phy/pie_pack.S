@@ -65,3 +65,28 @@ pie_pack_core:
 .Lpack_ret:
 	retw.n
 	.size pie_pack_core, . - pie_pack_core
+
+/* void pie_copy_words(uint32_t *dst, const uint32_t *src, size_t words); 16-byte aligned blocks + scalar tail. */
+	.align 4
+	.global pie_copy_words
+	.type pie_copy_words, @function
+pie_copy_words:
+	entry	a1, 16
+	srli	a5, a4, 2
+	loopnez	a5, .Lcopy_end
+	ee.vld.128.ip	q0, a3, 16
+	ee.vst.128.ip	q0, a2, 16
+.Lcopy_end:
+	movi	a5, 3
+	and	a4, a4, a5
+	beqz	a4, .Lcopy_ret
+.Lcopy_tail:
+	l32i	a5, a3, 0
+	s32i	a5, a2, 0
+	addi	a3, a3, 4
+	addi	a2, a2, 4
+	addi	a4, a4, -1
+	bnez	a4, .Lcopy_tail
+.Lcopy_ret:
+	retw.n
+	.size pie_copy_words, . - pie_copy_words
