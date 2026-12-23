@@ -72,7 +72,12 @@ static void cmd_scan(char **w, int n)
 		r[0][1] = mhz_to_khz(w[2]);
 		ranges = (const int32_t (*)[2])r, count = 1;
 	} else if (n == 2) {
-		const int band = atoi(w[1]);
+		char *end;
+		const long band = strtol(w[1], &end, 10);
+		if (end == w[1] || *end || band < 1) {
+			P("scan: '%s' is not a band number (scan [band | from to], e.g. scan 1 or scan 2110 2170)\n", w[1]);
+			return;
+		}
 		r[0][0] = r[0][1] = 0;
 		for (int32_t k = 1840000; k <= 2780000; k += 100)
 			if (scan_band(k) == band) {
@@ -80,7 +85,7 @@ static void cmd_scan(char **w, int n)
 				r[0][1] = k;
 			}
 		if (!r[0][0]) {
-			P("scan: band %d is not an FDD band this radio reaches\n", band);
+			P("scan: band %ld is not an FDD band this radio reaches\n", band);
 			return;
 		}
 		ranges = (const int32_t (*)[2])r, count = 1;
