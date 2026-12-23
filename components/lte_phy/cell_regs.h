@@ -17,4 +17,7 @@ extern int cell_regs_pci;	/* the PCI the tables are for, -1 before the first bui
  * their counts (whole CCEs) in nout. 0 or -1. */
 int cell_regs_make(int pci, int phich_res, bool phich_ext, int ports, int nprb, uint16_t *out, int max,
 		   uint16_t nout[3]);
+/* As above, with the subframe's PHICH multiplier (0, 1 or 2). */
+int cell_regs_make_mi(int pci, int phich_res, bool phich_ext, int ports, int nprb, int mi,
+		      uint16_t *out, int max, uint16_t nout[3]);
 #endif

@@ -53,6 +53,9 @@ enum {
  * builds take only LTE20_PCI, 2 ports, 100 PRB. 0, -EINVAL, -ENOTSUP, -ENOMEM. */
 int lte20_cell_set(int pci, int ports, int phich_res, bool phich_ext, int nprb);
 
+/* Scanner only: SIB1 of a two-port 20 MHz TDD cell. mi is subframe 5's PHICH multiplier. */
+int lte20_cell_set_tdd(int pci, int phich_res, bool phich_ext, int mi);
+
 /* One-time tables (FFT twiddles, bin map) and the work buffers: about 31 KB of heap. 0 or -ENOMEM. */
 int lte20_init(void);
 

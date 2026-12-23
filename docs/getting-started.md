@@ -46,8 +46,14 @@ gives you.
 signal (dB, relative to this board's input) and SNR. For 10, 15 and 20 MHz FDD cells with 2 or 4 ports, `details`
 shows the cell's SIB1: its operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity. 15 and 20 MHz need
 a board with PSRAM (`details: 15/20 MHz cells need a board with PSRAM`). Other widths say `details: 10, 15 and 20
-MHz cells only for now`; 1-port cells say `details: 2- and 4-port cells only for now`. TDD cells are listed as not
-supported; extended-CP cells (rare) may be missed. Every cell also gets one `JSON` line.
+MHz cells only for now`; 1-port cells say `details: 2- and 4-port cells only for now`. Extended-CP cells (rare)
+may be missed. Every cell also gets one `JSON` line.
+
+**TDD:** give the frequency range with `scan <from MHz> <to MHz>` (the band list is FDD). With normal CP the
+scanner checks two MIBs for the width and ports. On a two-port 20 MHz cell with PSRAM it also reads SIB1.
+The table shows the same PLMNs, TAC and cell identity as for FDD. The JSON line adds `subframeAssignment` and
+`specialSubframePatterns`. Until SIB1 gives the band it shows as 0. Only FDD cells set the crystal correction.
+
 A very strong cell (for example one cabled to the board) also reaches the radio 16, 32 or 48 MHz away from its
 frequency, because the 16 MS/s capture folds them onto each other. The scanner re-checks every cell it finds with a
 40 MS/s capture, where such copies land elsewhere, and lists only the real one.

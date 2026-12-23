@@ -37,6 +37,8 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Imain tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
           "$RUNNER_TEMP/candidates"
+      - name: "cell_scan: TDD timing, REGs and SIB1"
+        run: sh apps/cell_scan/tests/tdd.sh
       - name: "lte_phy: any-cell PDCCH REG tables vs srsRAN (cell_regs)"
         run: |
           mkdir -p "$RUNNER_TEMP/sdk" && echo '#define CONFIG_LTE_PHY_ANY_CELL 1' > "$RUNNER_TEMP/sdk/sdkconfig.h"

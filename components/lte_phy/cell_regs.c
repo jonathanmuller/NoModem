@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* The PDCCH REG order of a 50 or 100 PRB cell on the chip (36.211 6.2.4, 6.7, 6.9, 6.8.5), as srsRAN's
- * srsran_regs_init: any PCI, PHICH resource and duration; 1, 2 or 4 ports, normal CP, FDD. CONFIG_LTE_PHY_ANY_CELL
+ * srsran_regs_init: any PCI, PHICH resource and duration; 1, 2 or 4 ports, normal CP. CONFIG_LTE_PHY_ANY_CELL
  * builds only. */
 #include <stdbool.h>
 #include <stdlib.h>
@@ -12,16 +12,17 @@ uint16_t cell_pdcch_regs[3][CELL_REGS_MAX];
 uint16_t cell_pdcch_nregs[3];
 int cell_regs_pci = -1;
 
-int cell_regs_make(int pci, int phich_res, bool phich_ext, int ports, int nprb, uint16_t *out, int max,
-		   uint16_t nout[3])
+int cell_regs_make_mi(int pci, int phich_res, bool phich_ext, int ports, int nprb, int mi,
+		      uint16_t *out, int max, uint16_t nout[3])
 {
 	static const uint8_t perm[32] = {1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31,
 					 0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30};
 	static const uint8_t ng6[4] = {1, 3, 6, 12}; /* 6 Ng, Ng = 1/6, 1/2, 1, 2 */
 	if (pci < 0 || pci > 503 || phich_res < 0 || phich_res > 3 || ports < 1 || ports > 4 || ports == 3 ||
-	    nprb < 6 || nprb > 100)
+	    nprb < 6 || nprb > 100 || mi < 0 || mi > 2)
 		return -1;
-	const int nsc = 12 * nprb, nregs = 8 * nprb, groups = (ng6[phich_res] * nprb + 47) / 48; /* ceil(Ng N / 8) */
+	const int nsc = 12 * nprb, nregs = 8 * nprb;
+	const int groups = mi * ((ng6[phich_res] * nprb + 47) / 48); /* mi times ceil(Ng N / 8) */
 	/* Scratch: the REGs, their use, the free ones per symbol and the CFI's list (heap: ~6 KB at 100 PRB). */
 	uint16_t *reg = malloc(sizeof(uint16_t) * (size_t)(nregs + 3 * 3 * nprb + nregs));
 	bool *used = calloc((size_t)nregs, sizeof(bool));
@@ -79,6 +80,12 @@ int cell_regs_make(int pci, int phich_res, bool phich_ext, int ports, int nprb, 
 	free(reg);
 	free(used);
 	return 0;
+}
+
+int cell_regs_make(int pci, int phich_res, bool phich_ext, int ports, int nprb, uint16_t *out, int max,
+		   uint16_t nout[3])
+{
+	return cell_regs_make_mi(pci, phich_res, phich_ext, ports, nprb, 1, out, max, nout);
 }
 
 int esp_sdr_cell_regs_build(int pci, int phich_res, bool phich_ext, int ports)
