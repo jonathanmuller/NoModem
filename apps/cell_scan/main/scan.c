@@ -179,7 +179,9 @@ static uint64_t next_sf(uint64_t frame_start, unsigned period, unsigned phase)
 	const uint64_t earliest = sdr_cycles64() + 2U * cyc_ms;
 	uint64_t k = earliest > frame_start ? (earliest - frame_start + cyc_ms - 1) / cyc_ms : 0;
 	k += (period + phase - k % period) % period;
-	return frame_start + k * cyc_ms;
+	/* The cycle counter runs on the crystal: add its error over k ms, as rate_q16 does in read_sib1_20. */
+	const int64_t cycles = (int64_t)(k * cyc_ms);
+	return frame_start + (uint64_t)(cycles + cycles * esp_sdr_get_freq_corr_ppb() / 1000000000);
 }
 
 /* Subframe 0 of the cell: the MIB, and the offset left (*cfo) when the CRS sync is sure of it (*precise: 50 PRB of
@@ -327,7 +329,8 @@ static void details(struct cell *c)
 	if (esp_sdr_set_freq_corr_ppb(ppb) != 0) goto out;
 	sdr_sleep_ms(2);
 	esp_sdr_dl_set_pci(c->pci);
-	uint64_t frame_start = c->t_pss - pss_in_sf - (uint64_t)c->sf * cyc_ms;
+	/* t_pss counts from the capture's cycle stamp; its samples start rx_bias_cycles later (as in cycle_of_start). */
+	uint64_t frame_start = c->t_pss + rx_bias_cycles - pss_in_sf - (uint64_t)c->sf * cyc_ms;
 	struct esp_sdr_rx_burst b;
 	float cfo = 0;
 	bool precise = false;
