@@ -97,7 +97,7 @@ static void cmd_xtal(char **w, int n)
 	if (n == 3 && !strcmp(w[1], "set")) {
 		char *end;
 		const long v = strtol(w[2], &end, 10);
-		if (*end != '\0' || labs(v) > ESP_SDR_FREQ_CORR_MAX_PPB) {
+		if (*end != '\0' || v < -ESP_SDR_FREQ_CORR_MAX_PPB || v > ESP_SDR_FREQ_CORR_MAX_PPB) {
 			P("xtal set: give the correction in ppb, within +-%d\n", ESP_SDR_FREQ_CORR_MAX_PPB);
 			return;
 		}
@@ -110,18 +110,6 @@ static void cmd_xtal(char **w, int n)
 		g_stored = false;
 		(void)esp_sdr_set_freq_corr_ppb(0); /* a wrong value typed by hand must not spoil the next scan */
 		P("xtal: %s\n", board_xtal_clear() == 0 ? "cleared; the next scan measures it again" : "clear failed");
-	} else if (n == 3 && !strcmp(w[1], "set")) {
-		char *end;
-		const long v = strtol(w[2], &end, 10);
-		if (end == w[2] || *end || v < -ESP_SDR_FREQ_CORR_MAX_PPB || v > ESP_SDR_FREQ_CORR_MAX_PPB) {
-			P("xtal: give a whole number within +-%d ppb\n", ESP_SDR_FREQ_CORR_MAX_PPB);
-		} else if (board_xtal_store((int32_t)v) != 0) {
-			P("xtal: NOT stored (NVS error)\n");
-		} else {
-			g_stored = true;
-			(void)esp_sdr_set_freq_corr_ppb((int32_t)v);
-			P("xtal: %ld ppb (stored)\n", v);
-		}
 	} else if (n == 1) {
 		if (board_xtal_load(&ppb) == 0)
 			P("xtal: %ld ppb (stored)\n", (long)ppb);
