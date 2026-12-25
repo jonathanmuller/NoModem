@@ -290,11 +290,13 @@ static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_bu
  * pipeline offset and the offset left), then its control region and PDSCH. */
 static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo)
 {
-	struct lte20_cell cell = {
-		.ref_cycle = frame_start, .sfn0 = (uint16_t)c->sfn, .cfo_hz = cfo, .synced = true,
-		.rate_q16 = (int32_t)(((int64_t)esp_sdr_get_freq_corr_ppb() * (int64_t)LTE20_SF_CYCLES * 65536) / 1000000000),
-	};
 	for (int attempt = 0; attempt < 8 && !c->sib1; attempt++) {
+		/* Fresh each time: lte20 keeps the offset of its first lock, and a wrong one spoiled all the tries. */
+		struct lte20_cell cell = {
+			.ref_cycle = frame_start, .sfn0 = (uint16_t)c->sfn, .cfo_hz = cfo, .synced = true,
+			.rate_q16 = (int32_t)(((int64_t)esp_sdr_get_freq_corr_ppb() * (int64_t)LTE20_SF_CYCLES * 65536) /
+					      1000000000),
+		};
 		const uint32_t sf = lte20_rx_next(&cell, 20, (unsigned)(c->sfn % 2) * 10U + 5U, 2000);
 		struct lte20_control control = {0};
 		uint8_t payload[256];
