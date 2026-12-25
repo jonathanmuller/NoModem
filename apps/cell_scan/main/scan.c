@@ -253,7 +253,7 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 
 #if CONFIG_LTE_PHY_ANY_CELL /* else (apps/mhz20) up to the MIB: the 10 MHz SIB1 decoder is built for one cell */
 /* SIB1: subframe 5 of even frames. */
-static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_burst *b)
+static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_burst *b, struct sib1_sched *sched)
 {
 	const unsigned phase = (unsigned)(c->sfn % 2) * 10U + 5U;
 	for (int attempt = 0; attempt < 8 && !c->sib1; attempt++) {
@@ -274,7 +274,7 @@ static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_bu
 			esp_sdr_dl_set_cfo(cfo_was);
 			len = esp_sdr_si_from_capture(b->words, (int)b->count, start_cp, 5, payload, sizeof(payload));
 		}
-		const int parsed = len > 0 ? sib1_cell(payload, len, &c->si) : -1;
+		const int parsed = len > 0 ? sib1_cell(payload, len, &c->si, sched) : -1;
 		if (scan_diag) {
 			int cfi = 0;
 			float pcfich = 0;
@@ -285,6 +285,9 @@ static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_bu
 		c->sib1 = parsed == 0;
 	}
 }
+
+static void read_other_sibs(struct cell *c, const struct sib1_sched *sched, uint64_t frame_start,
+			    struct esp_sdr_rx_burst *b, struct lte20_cell *wide);
 
 /* SIB1 of a 15 or 20 MHz cell: lte20's 40 MS/s subframe capture, timed from the MIB's frame (its first capture finds the
  * pipeline offset and the offset left), then its control region and PDSCH. */
@@ -298,14 +301,95 @@ static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo)
 		const uint32_t sf = lte20_rx_next(&cell, 20, (unsigned)(c->sfn % 2) * 10U + 5U, 2000);
 		struct lte20_control control = {0};
 		uint8_t payload[256];
+		struct sib1_sched sched = {0};
 		const int len = lte20_rx_block(&cell, sf, 0xffff, payload, sizeof(payload), &control);
 		if (scan_diag)
 			P("diag   SIB1 20 MHz try %d: %d (CFI %d, PCFICH %.2f, SNR %.1f dB)\n", attempt, len, control.cfi,
 			  control.pcfich_quality, control.snr_db);
-		c->sib1 = len > 0 && sib1_cell(payload, len, &c->si) == 0;
+		c->sib1 = len > 0 && sib1_cell(payload, len, &c->si, &sched) == 0;
+		if (c->sib1) read_other_sibs(c, &sched, frame_start, NULL, &cell);
 		if (len == -ENOMEM) {
 			c->sib1_no_mem = true;
 			break;
+		}
+	}
+}
+
+/* SIB3/5/6/7 in the SI window after SIB1. Each schedulingInfoList entry is an SI message with its own
+ * period and its own slot (k * window) in the cell's SI period (36.331 5.2.1.2); the payload's sib-TypeAndInfo
+ * list is walked (esp_sdr_si_scan) so a message that bundles SIB2 + SIB3 still yields the priority.
+ * Priorities only: SIB3/SIB5 give the LTE serving/neighbour cellReselectionPriority, SIB6/SIB7 the legacy
+ * 3G/2G one. wide: a 15/20 MHz cell's clock (lte20's captures), NULL: a 10 MHz cell (b). */
+#define SI_SWEEP_MAX 16 /* capture budget per cell: the sweep must not stall a scan for long */
+static void read_other_sibs(struct cell *c, const struct sib1_sched *sched, uint64_t frame_start,
+			    struct esp_sdr_rx_burst *b, struct lte20_cell *wide)
+{
+	/* Nothing left to learn: both priorities are already known. */
+	if (c->lte_prio_set && c->legacy_prio_set) return;
+	const unsigned window = sched->si_window_ms ? sched->si_window_ms : 1; /* ms -> try each subframe in it */
+	const unsigned n = sched->n_sched ? sched->n_sched : 1;
+	/* Which SIBs the schedule promises: the sweep can stop as soon as all of them were decoded. */
+	uint64_t want = 0;
+	for (unsigned k = 0; k < n && k < 32; k++) {
+		const uint64_t mask = sched->sched_mask[k] ? sched->sched_mask[k] : (k == 0 ? sched->sib_schedule_mask : 0);
+		want |= mask & ((1ULL << 3) | (1ULL << 5) | (1ULL << 6) | (1ULL << 7));
+	}
+	if (scan_diag) {
+		P("diag   SI window %u ms, %u messages:", window, n);
+		for (unsigned k = 0; k < n && k < 32; k++)
+			P(" [%u] T %u frames SIBs 0x%lx", k, sched->sched_period_frames[k], (unsigned long)sched->sched_mask[k]);
+		P("\n");
+	}
+	if (!want) return;
+	uint64_t seen = 0;
+	unsigned attempts = 0;
+	for (unsigned k = 0; k < n && k < 32 && attempts < SI_SWEEP_MAX; k++) {
+		const uint64_t mask = sched->sched_mask[k] ? sched->sched_mask[k] : (k == 0 ? sched->sib_schedule_mask : 0);
+		if (!mask || !(mask & (want & ~seen))) continue;
+		const unsigned period = esp_sdr_si_period_ms(sched->sched_period_frames[k]
+								? sched->sched_period_frames[k]
+								: sched->si_period_frames);
+		if (!period) continue; /* si-Periodicity 7: no sweep (next_sf divides by the period) */
+		const unsigned slot = esp_sdr_si_slot_ms(k, window); /* the message's start in the SI period */
+		/* Anchor the window on the SFN of the frame we are in (TS 36.331 5.2.1.2, the window for entry k
+		 * starts at SFN floor(k*w/10), subframe k*w mod 10). */
+		const unsigned phase = esp_sdr_si_slot_phase(c->sfn, period / 10U, slot);
+		for (unsigned i = 0; i < window && attempts < SI_SWEEP_MAX; i++) {
+			const unsigned sf = (phase + i) % period;
+			if ((sf + 10U * (unsigned)(c->sfn % 2)) % 20 == 5) continue; /* SF5 of an even frame carries SIB1 */
+			attempts++;
+			uint8_t payload[ESP_SDR_SI_MAX_BYTES];
+			int len;
+			struct lte20_control control = {0};
+			if (wide) {
+				len = lte20_rx_block(wide, lte20_rx_next(wide, period, sf, 2000), 0xffff, payload,
+						     sizeof(payload), &control);
+			} else {
+				int start;
+				if (capture_sf(next_sf(frame_start, period, sf), b, &start, NULL) != 0) continue;
+				len = esp_sdr_si_from_capture(b->words, (int)b->count, start, (int)(sf % 10), payload,
+							      sizeof(payload));
+			}
+			struct esp_sdr_si_priority si = {0};
+			const int parsed = len > 0 ? esp_sdr_si_scan(payload, (size_t)len, &si) : 0;
+			if (scan_diag) {
+				P("diag   SI %u +%u ms: %d (SNR %.1f dB) parse %d seen 0x%lx", k, i, len, control.snr_db, parsed,
+				  (unsigned long)si.seen_mask);
+				for (int m = 0; m < len; m++) P("%s%02x", m ? "" : " ", payload[m]);
+				P("\n");
+			}
+			if (len <= 0 || parsed == -ENOMSG) continue;
+			seen |= si.seen_mask; /* parsed -ENOTSUP: a SIB it cannot walk, after those in si */
+			if (si.lte_set) { /* the highest of SIB3 and SIB5, which come in different messages */
+				if (!c->lte_prio_set || si.lte > c->lte_prio) c->lte_prio = (uint8_t)si.lte;
+				c->lte_prio_set = true;
+			}
+			if (si.legacy_set) { /* the highest of SIB6 and SIB7 */
+				if (!c->legacy_prio_set || si.legacy > c->legacy_prio) c->legacy_prio = (uint8_t)si.legacy;
+				c->legacy_prio_set = true;
+			}
+			if (!(want & ~seen)) return; /* all scheduled priority SIBs read: done */
+			break; /* the rest of the window repeats this message */
 		}
 	}
 }
@@ -389,8 +473,10 @@ static void details(struct cell *c)
 #if CONFIG_LTE_PHY_ANY_CELL
 		if (c->nprb == 50 && c->ports != 1) {
 			esp_sdr_dl_set_cfo(c->xtal_ok ? 0.0f : cfo);
-			read_sib1(c, frame_start, &b);
+			struct sib1_sched sched = {0};
+			read_sib1(c, frame_start, &b, &sched);
 			if (scan_diag && c->sib1) read_sib2_diag(c, frame_start, &b);
+			if (c->sib1) read_other_sibs(c, &sched, frame_start, &b, NULL); /* SIB3/5/6/7 priorities from this SIB1's schedule */
 		} else if ((c->nprb == 75 || c->nprb == 100) && c->ports != 1 && !c->sib1_no_mem)
 			read_sib1_20(c, frame_start, c->xtal_ok ? 0.0f : cfo);
 		if (scan_diag) read_sfn_diag(c, frame_start, &b);
@@ -571,6 +657,13 @@ void scan_print(const struct cell *c, int n)
 		} else {
 			snprintf(details, sizeof(details), "no SIB1 (weak?)");
 		}
+		/* cellReselectionPriority of the broadcast SIBs, when decoded (36.331): both shown, no verdict — a
+		 * higher legacy than LTE priority is the 2G-downgrade indicator, decided by the consumer. */
+		if (c->sib1 && (c->lte_prio_set || c->legacy_prio_set)) {
+			size_t at = strlen(details);
+			snprintf(details + at, sizeof(details) - at, " | prio lte %u legacy %u",
+				 c->lte_prio_set ? c->lte_prio : 0u, c->legacy_prio_set ? c->legacy_prio : 0u);
+		}
 		char width[24] = "-";
 		if (c->nprb) snprintf(width, sizeof(width), "%g MHz", c->nprb == 6 ? 1.4 : c->nprb / 5.0);
 		P("%6ld.%ld %4d  %3d  %-4s  %-7s %5s  %21.1f  %8.1f  %s\n", (long)(c->khz / 1000),
@@ -593,6 +686,8 @@ void scan_print(const struct cell *c, int n)
 			       (long)x->ppb);
 		if (x->sib1) P(",\"plmn\":[%s],\"tac\":%u,\"cell_id\":%u,\"barred\":%s", p, x->si.tac, x->si.cell_id,
 			       x->si.barred ? "true" : "false");
+		if (x->lte_prio_set) P(",\"lte_prio\":%u", x->lte_prio);
+		if (x->legacy_prio_set) P(",\"legacy_prio\":%u", x->legacy_prio);
 		P("}\n");
 	}
 }
