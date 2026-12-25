@@ -147,6 +147,13 @@ column is the SIM in hex: copy it for one SIM into a one-line text file, `privat
 identity and keys: keep it secret. (Onomondo's own SoftSIMs give the same hex with the
 [Onomondo SoftSIM CLI](https://github.com/onomondo/onomondo-softsim-cli): `softsim next --format=hex`.)
 
+For lab or test-network SIMs where you already hold `IMSI`, `ICCID`, `K` and `OPc` (or `OP`),
+`scripts/make_softsim.py` packs and checks the same hex profile locally (`python3 scripts/make_softsim.py
+--imsi ... --iccid ... --ki-file ki.hex --opc-file opc.hex --out private/sim/profile.txt`, mode 0600;
+stdlib-only for `OPc`, optional `cryptography` for `OP`). To dump accessible public EFs from a physical
+SIM/USIM over PC/SC, see [sim2softsim](https://github.com/P1R4N351/sim2softsim); production USIMs do not
+expose `K`/`OPc` over APDU.
+
 Your cell's core network must know this SIM (IMSI, K, OPc). The code asks for no APN: the network's default
 APN is used.
 
