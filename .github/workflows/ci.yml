@@ -37,6 +37,13 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Imain -I../../components/common/esp_sdr/include tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
           "$RUNNER_TEMP/candidates"
+      - name: "cell_scan: 5G NR SIB1 decoder (nr_sib1_test)"
+        working-directory: apps/cell_scan
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Imain tests/nr_sib1_test.c \
+            main/nr_tables.c main/nr_polar.c main/nr_ldpc.c main/nr_sib1.c main/nr_pdcch_pdsch.c \
+            -lm -o "$RUNNER_TEMP/nr_sib1_test"
+          "$RUNNER_TEMP/nr_sib1_test"
       - name: "lte_phy: any-cell PDCCH REG tables vs srsRAN (cell_regs)"
         run: |
           mkdir -p "$RUNNER_TEMP/sdk" && : > "$RUNNER_TEMP/sdk/sdkconfig.h"

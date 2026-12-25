@@ -5,11 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 
 #include <esp_sdr/esp_sdr.h>
 #include <esp_sdr/esp_sdr_rx.h>
 
+#include "nr_pdcch_pdsch.h"
 #include "scan.h"
 #include "sdr_os.h"
 
@@ -38,6 +40,10 @@ static struct nr_found {
 	int32_t khz;
 	int band, u;
 	struct nr_cell c;
+	bool sib1;
+	bool sib1_no_mem;
+	int pdcch_al, sib1_tbs, ldpc_iters;
+	nr_sib1_info_t si;
 } g_found[SCAN_CELLS_MAX];
 static int g_n;
 
@@ -90,10 +96,119 @@ static int search(const struct esp_sdr_rx_burst *b, uint64_t t0, int32_t lo, con
 	return nhits;
 }
 
+static int capture_slot_iq(enum esp_sdr_rate rate, uint64_t at_cyc, uint32_t period_ms,
+			   int32_t ppb, struct esp_sdr_rx_burst *burst,
+			   struct esp_sdr_rx_span *span, nr_iq_view_t *view, uint64_t *t0_out)
+{
+	if (rate == ESP_SDR_RATE_16MSPS) {
+		if (scan_capture(rate, at_cyc, period_ms, ppb, burst, t0_out) != 0) return -1;
+		memset(view, 0, sizeof(*view));
+		view->words[0] = burst->words;
+		view->counts[0] = (uint32_t)burst->count;
+		view->n_segs = 1;
+		view->total = (uint32_t)burst->count;
+		view->fs_hz = 16e6f;
+		return 0;
+	}
+	const uint32_t period = (uint32_t)((int64_t)(period_ms * cyc_ms) * (1000000000 + ppb) / 1000000000);
+	while (at_cyc < sdr_cycles64() + 2U * cyc_ms) at_cyc += period;
+	const int64_t lead_us = (int64_t)(at_cyc - sdr_cycles64()) / 240 - 1000;
+	if (lead_us > 0) sdr_sleep_us((uint32_t)lead_us);
+	if (esp_sdr_rx_capture_span_at(rate, ESP_SDR_RX_SPAN_MAX, at_cyc, 3000, NULL, NULL, span) != 0) {
+		return -1;
+	}
+	memset(view, 0, sizeof(*view));
+	view->n_segs = span->segs;
+	view->total = span->count;
+	view->fs_hz = 40e6f;
+	for (unsigned s = 0; s < span->segs && s < NR_MAX_SEGMENTS; s++) {
+		view->words[s] = span->seg[s].words;
+		view->counts[s] = span->seg[s].count;
+	}
+	*t0_out = span->t0;
+	return 0;
+}
+
+static void nr_decode_sib1(struct nr_found *f, uint64_t t_pss, int32_t ppb)
+{
+	nr_coreset0_cfg_t c0;
+	nr_ss0_occasion_t occ;
+	if (!f->c.mib || f->c.kssb > 23) return;
+	if (nr_coreset0_lookup(15 * f->u, f->c.scs, f->c.coreset0, &c0) != 0) return;
+	if (nr_ss0_occasion(f->c.ss0, f->c.ssb, f->c.scs, c0.n_sym, &occ) != 0) return;
+	const int l_ssb = nr_ssb_start_sym(f->band, f->u, f->c.ssb);
+	if (l_ssb < 0 || c0.n_rb > 48) return;
+
+	const int32_t f_c0_khz = nr_coreset0_center_khz(f->khz, 15 * f->u, f->c.scs, f->c.kssb, &c0);
+	const int32_t bw_khz = (int32_t)c0.n_rb * 12 * f->c.scs;
+	const enum esp_sdr_rate rate = (bw_khz <= 11000) ? ESP_SDR_RATE_16MSPS : ESP_SDR_RATE_40MSPS;
+	const float fs_hz = (rate == ESP_SDR_RATE_40MSPS) ? 40e6f : 16e6f;
+	const float lead_us = 40.0f;
+
+	size_t arena_bytes = (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) ? 168000u : NR_SIB1_ARENA_MIN_BYTES;
+	void *arena = (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0)
+			      ? heap_caps_malloc(arena_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+			      : malloc(arena_bytes);
+	if (!arena) {
+		f->sib1_no_mem = true;
+		return;
+	}
+	if (rate == ESP_SDR_RATE_40MSPS) (void)esp_sdr_rx_set_lpf(0);
+	if (scan_tune(f_c0_khz) == 0) {
+		struct esp_sdr_rx_burst burst;
+		struct esp_sdr_rx_span span;
+		nr_iq_view_t view;
+		const int sfn_delta = ((int)occ.sfn_mod2 - (f->c.sfn & 1) + 2) & 1;
+		const int slots_per_frame = (f->c.scs == 30) ? 20 : 10;
+		for (int attempt = 0; attempt < 4 && !f->sib1; attempt++) {
+			const int target_slot = occ.slot_n0 + (attempt & 1);
+			if (target_slot >= slots_per_frame) continue;
+			const int frame_step = sfn_delta + 2 * (attempt >> 1);
+			const double dt_us = nr_slot_delta_us(f->c.half, l_ssb, f->u, frame_step,
+							      target_slot, f->c.scs);
+			uint64_t target_cyc = 0;
+			double slot_start_cyc = 0.0;
+			nr_align_slot_cycles(t_pss, dt_us, (double)lead_us, ppb, sdr_cycles64(),
+					     &target_cyc, &slot_start_cyc);
+			uint64_t t0 = 0;
+			if (capture_slot_iq(rate, target_cyc, 20, ppb,
+					    &burst, &span, &view, &t0) != 0) {
+				continue;
+			}
+			const double period_cyc = 20.0 * 240000.0 * (1.0 + (double)ppb * 1e-9);
+			for (int k = 0; k < 16 && slot_start_cyc < (double)t0; k++) {
+				slot_start_cyc += period_cyc;
+			}
+			const double slot_off_cyc = slot_start_cyc - (double)t0;
+			nr_slot_params_t sp = {
+				.pci = f->c.pci,
+				.scs_common = f->c.scs,
+				.slot_idx = target_slot,
+				.dmrs_pos = f->c.dmrs_pos,
+				.first_sym_c0 = (attempt & 1) ? 0 : occ.first_sym,
+				.freq_off_hz = f->c.cfo_hz,
+				.slot_start_raw = (float)(slot_off_cyc * ((double)fs_hz / 240e6)),
+				.c0 = c0,
+			};
+			nr_sib1_result_t res;
+			if (nr_decode_sib1_slot(&view, &sp, arena, arena_bytes, &res) == 0 && res.ok) {
+				f->sib1 = true;
+				f->si = res.sib1;
+				f->pdcch_al = res.dci.al;
+				f->sib1_tbs = res.tbs_bits;
+				f->ldpc_iters = res.ldpc_iters;
+			}
+		}
+	}
+	if (rate == ESP_SDR_RATE_40MSPS) (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
+	free(arena);
+}
+
 /* The whole block of a hit, up to 4 periods: into g_found unless known. */
 static void decode(const struct hit *h, int band, int u)
 {
 	struct nr_found f = {.khz = h->khz, .band = band, .u = u};
+	uint64_t t_pss = 0;
 	/* The cell's clock against this board's: a search takes seconds, 20 ppm of them are 100 us. */
 	const int32_t ppb = esp_sdr_get_freq_corr_ppb() - (int32_t)lroundf(h->hz * 1e6f / (float)h->khz);
 	if (scan_tune(h->khz) != 0) return;
@@ -104,10 +219,14 @@ static void decode(const struct hit *h, int band, int u)
 		uint64_t t0;
 		if (scan_capture(ESP_SDR_RATE_16MSPS, h->t - lead * cyc_per_raw, 20, ppb, &b, &t0) != 0) continue;
 		if (!nr_ssb(b.words, (int)b.count, lead - NR_DEC / u, h->nid2, h->hz, u, scan_work, &c)) continue;
-		if (c.mib || c.sss > f.c.sss) f.c = c;
+		if (c.mib || c.sss > f.c.sss) {
+			f.c = c;
+			t_pss = t0 + (uint64_t)c.pss_raw_pos * cyc_per_raw;
+		}
 	}
 	if (!f.c.mib && f.c.sss < sss_only) return;
 	f.c.cfo_hz += h->hz;
+	if (f.c.mib && f.c.kssb <= 23 && t_pss != 0) nr_decode_sib1(&f, t_pss, ppb);
 	for (int i = 0; i < g_n; i++) {	/* again, or another beam: the strongest stays */
 		if (g_found[i].c.pci != f.c.pci || g_found[i].u != u || labs(g_found[i].khz - f.khz) > 300) continue;
 		if (g_found[i].c.signal_db < f.c.signal_db) g_found[i] = f;
@@ -116,12 +235,12 @@ static void decode(const struct hit *h, int band, int u)
 	if (g_n == SCAN_CELLS_MAX) return;
 	g_found[g_n++] = f;
 	P("nr: cell at %ld.%02ld MHz PCI %d%s\n", (long)(f.khz / 1000), (long)(f.khz % 1000 / 10), f.c.pci,
-	  f.c.mib ? "" : " (no MIB)");
+	  f.sib1 ? " (SIB1)" : f.c.mib ? "" : " (no MIB)");
 }
 
 static void print(void)
 {
-	P("\n    SSB MHz  band  PCI  SCS  beam  signal (dB, relative)  SNR (dB)  offset (Hz)  MIB\n");
+	P("\n    SSB MHz  band  PCI  SCS  beam  signal (dB, relative)  SNR (dB)  offset (Hz)  MIB / SIB1\n");
 	for (int i = 0; i < g_n; i++) {
 		const struct nr_found *f = &g_found[i];
 		const struct nr_cell *c = &f->c;
@@ -130,6 +249,18 @@ static void print(void)
 		if (c->mib) P("SFN %d, SIB1 %s, k_SSB %d, CORESET0 %d, SS0 %d%s", c->sfn, c->kssb > 23 ? "none" :
 			      c->scs == 30 ? "30 kHz" : "15 kHz", c->kssb, c->coreset0, c->ss0, c->barred ? ", barred" : "");
 		else P("none (weak?)");
+		if (f->sib1 && f->si.nplmn > 0) {
+			P(" | PLMN ");
+			for (int k = 0; k < f->si.nplmn; k++) {
+				if (k) P(",");
+				P("%03d-%0*d", f->si.plmn[k].mcc, f->si.plmn[k].mnc_digits, f->si.plmn[k].mnc);
+			}
+			if (f->si.has_tac) P(" TAC 0x%06lx", (unsigned long)f->si.tac);
+			P(" CellID 0x%09llx (AL%d TBS %d it %d)", (unsigned long long)f->si.cell_id,
+			  f->pdcch_al, f->sib1_tbs, f->ldpc_iters);
+		} else if (f->sib1_no_mem) {
+			P(" | SIB1: no mem");
+		}
 		for (int j = 0; j < g_n; j++)	/* the capture at 16 MS/s folds a strong cell 48 MHz away onto a raster point */
 			if (labs(g_found[j].khz - f->khz) == 48000 && g_found[j].c.pci == c->pci && g_found[j].c.signal_db > c->signal_db)
 				P("; a copy of %ld MHz?", (long)(g_found[j].khz / 1000));

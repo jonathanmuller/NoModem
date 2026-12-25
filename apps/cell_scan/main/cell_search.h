@@ -80,6 +80,8 @@ int cs_identify(const float *x0, int n0, const float *x1, int n1, const struct p
 struct nr_cell {
 	int pci, ssb, sfn;	/* ssb: the block's index (beam) */
 	int kssb, scs, coreset0, ss0;	/* the MIB; scs: of SIB1 (kHz); kssb >= 24: no SIB1 here */
+	int dmrs_pos, half;	/* dmrs-TypeA-Position (2 or 3); half frame (0 or 1) */
+	int pss_raw_pos;	/* refined PSS useful-part sample index in the capture burst */
 	bool barred, mib;	/* mib: the PBCH's CRC agrees (else only pci and sss count) */
 	float sss, cfo_hz, signal_db, snr_db;	/* cfo_hz: SSB centre - expected */
 };
