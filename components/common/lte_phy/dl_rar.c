@@ -2140,7 +2140,7 @@ enum mib_mode { MIB_NORMAL, MIB_FSTD, MIB_SMOOTH };
 
 #if CONFIG_LTE_PHY_ANY_CELL
 /* Triangular pilot averaging, evaluated only at the knots needed to
- * interpolate the central six RB. Reuse ref as scratch. */
+ * interpolate the central six RB. Reuse tmp as scratch. */
 static void mib_smooth(cplxf *h, cplxf *tmp, int span)
 {
 	const int first = (NCRS - 12) / 2 - 1, last = (NCRS + 12) / 2;
@@ -2165,7 +2165,7 @@ static bool mib_has_pilots(int n, int start)
 #endif
 
 static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib,
-				  enum mib_mode mode, int span, int rx_ports)
+				  enum mib_mode mode)
 {
 	memset(mib, 0, sizeof(*mib));
 	pusch_arena_reset();
@@ -2181,7 +2181,7 @@ static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, stru
 	cplxf *hp2 = pusch_arena_alloc(sizeof(cplxf) * NCRS), *hp3 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
 	if (!hp2 || !hp3) return -13;
 	int off2 = 0, off3 = 0;
-	if (rx_ports == 4) {
+	if (mode != MIB_NORMAL) {
 		demod_symbol(words, n, start, 8, td);
 		crs_ref(1, 1, 1, ref, kp, sb);
 		off2 = kp[0];
@@ -2190,8 +2190,6 @@ static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, stru
 		off3 = kp[0];
 		for (int i = 0; i < NCRS; i++) hp3[i] = grid_at(td, kp[i]) * conjf(ref[i]);
 	}
-#else
-	(void)span;
 #endif
 	demod_symbol(words, n, start, 7, td);
 	crs_ref(1, 0, 0, ref, kp, sb);
@@ -2210,12 +2208,10 @@ static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, stru
 			cplxf *h = port ? hp1 : hp0;
 			int off = port ? off1 : off0;
 			for (int i = 0; i < NCRS; i++) h[i] = 0.5f * (h[i] + crs_interp(ref, kp[0], 6 * i + off));
-			mib_smooth(h, ref, span);
+			mib_smooth(h, ref, 17);
 		}
-		if (rx_ports == 4) {
-			mib_smooth(hp2, ref, span);
-			mib_smooth(hp3, ref, span);
-		}
+		mib_smooth(hp2, ref, 17);
+		mib_smooth(hp3, ref, 17);
 		demod_symbol(words, n, start, 7, td);
 	}
 #endif
@@ -2234,14 +2230,11 @@ static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, stru
 			cplxf h0 = 0.5f * (crs_interp(hp0, off0, ka) + crs_interp(hp0, off0, kb));
 			cplxf h1 = 0.5f * (crs_interp(hp1, off1, ka) + crs_interp(hp1, off1, kb));
 #if CONFIG_LTE_PHY_ANY_CELL
-			if (rx_ports == 4 && (p / 2) % 2 == 0) {	/* ports 0 and 2 */
+			if (mode != MIB_NORMAL && (p / 2) % 2 == 0) {	/* ports 0 and 2 */
 				h1 = 0.5f * (crs_interp(hp2, off2, ka) + crs_interp(hp2, off2, kb));
-			} else if (rx_ports == 4) {		/* ports 1 and 3 */
+			} else if (mode != MIB_NORMAL) {		/* ports 1 and 3 */
 				h0 = h1;
 				h1 = 0.5f * (crs_interp(hp3, off3, ka) + crs_interp(hp3, off3, kb));
-			} else if (rx_ports == 1) {
-				/* Single-port PBCH has no Alamouti cross term. */
-				h1 = 0.0f;
 			}
 #endif
 			/* Keep matched-filter reliability on the retry; don't amplify fades. */
@@ -2258,7 +2251,6 @@ static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, stru
 	/* FFT buffers done: move soft to the arena start and decode from there */
 	pusch_arena_reset();
 	float* soft2 = pusch_arena_alloc(sizeof(float) * 480);
-	if (!soft2) return -13;
 	if (soft2 != soft) memmove(soft2, soft, sizeof(float) * 480);
 	soft = soft2;
 	float* seq = pusch_arena_alloc(sizeof(float) * 480);
@@ -2301,7 +2293,6 @@ static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, stru
 		static const unsigned mask[3] = {0x0000u, 0xFFFFu, 0x5555u};
 		static const int ports[3] = {1, 2, 4};
 		for (int q = 0; q < 3; q++) {
-			if (mode == MIB_SMOOTH && ports[q] != rx_ports) continue;
 			if ((crc ^ mask[q]) == rx) {
 				unsigned v = 0;
 				for (int i = 0; i < 24; i++) v = (v << 1) | bits[i];
@@ -2309,7 +2300,6 @@ static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, stru
 				if (degenerate) continue;
 				static const int bw[6] = {6, 15, 25, 50, 75, 100};
 				int b3 = (int)(v >> 21) & 7;
-				if (mode == MIB_SMOOTH && b3 >= 6) continue;
 				mib->nprb = b3 < 6 ? bw[b3] : -1;
 				mib->phich_ext = (int)(v >> 20) & 1;
 				mib->phich_res = (int)(v >> 18) & 3;
@@ -2323,29 +2313,186 @@ static DL_COLD int mib_decode_once(const uint32_t* words, int n, int start, stru
 	return 0;
 }
 
+#if CONFIG_LTE_PHY_ANY_CELL
+/* Demodulate the PBCH and pilot symbols once, then test narrower smoothing
+ * windows and 1/2-port hypotheses on the cached grids (7 FFTs total). */
+static DL_COLD int mib_decode_smooth_retries(const uint32_t *words, int n, int start,
+					     struct esp_sdr_mib *mib)
+{
+	memset(mib, 0, sizeof(*mib));
+	pusch_arena_reset();
+	cplxf *td = pusch_arena_alloc(sizeof(cplxf) * NFFT);
+	cplxf *raw0 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	cplxf *raw1 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	cplxf *raw2 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	cplxf *raw3 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	cplxf *hp0 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	cplxf *hp1 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	cplxf *hp2 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	cplxf *hp3 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	cplxf *ref = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	cplxf *pbch = pusch_arena_alloc(sizeof(cplxf) * (4 * 72));
+	float *sb = pusch_arena_alloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8));
+	float *soft = pusch_arena_alloc(sizeof(float) * 480);
+	float *seq = pusch_arena_alloc(sizeof(float) * 480);
+	float *acc = pusch_arena_alloc(sizeof(float) * 120);
+	uint64_t *tb = pusch_arena_alloc(sizeof(uint64_t) * VIT_TRACE(40));
+	if (!td || !raw0 || !raw1 || !raw2 || !raw3 || !hp0 || !hp1 || !hp2 || !hp3 ||
+	    !ref || !pbch || !sb || !soft || !seq || !acc || !tb)
+		return -13;
+	int kp[NCRS];
+	demod_symbol(words, n, start, 8, td);
+	crs_ref(1, 1, 1, ref, kp, sb);
+	int off2 = kp[0];
+	for (int i = 0; i < NCRS; i++) raw2[i] = grid_at(td, kp[i]) * conjf(ref[i]);
+	crs_ref(1, 1, 0, ref, kp, sb);
+	int off3 = kp[0];
+	for (int i = 0; i < NCRS; i++) raw3[i] = grid_at(td, kp[i]) * conjf(ref[i]);
+
+	demod_symbol(words, n, start, 7, td);
+	crs_ref(1, 0, 0, ref, kp, sb);
+	int off0 = kp[0];
+	for (int i = 0; i < NCRS; i++) raw0[i] = grid_at(td, kp[i]) * conjf(ref[i]);
+	crs_ref(1, 0, 1, ref, kp, sb);
+	int off1 = kp[0];
+	for (int i = 0; i < NCRS; i++) raw1[i] = grid_at(td, kp[i]) * conjf(ref[i]);
+
+	demod_symbol(words, n, start, 11, td);
+	for (int port = 0; port < 2; port++) {
+		/* Slot symbol 4 swaps the combs. Align to symbol 0 before averaging. */
+		crs_ref(1, 4, 1 - port, ref, kp, sb);
+		for (int i = 0; i < NCRS; i++) ref[i] = grid_at(td, kp[i]) * conjf(ref[i]);
+		cplxf *h = port ? raw1 : raw0;
+		int off = port ? off1 : off0;
+		for (int i = 0; i < NCRS; i++)
+			h[i] = 0.5f * (h[i] + crs_interp(ref, kp[0], 6 * i + off));
+	}
+
+	for (int l = 7; l <= 10; l++) {
+		demod_symbol(words, n, start, l, td);
+		cplxf *dst = pbch + (l - 7) * 72;
+		for (int k = 0; k < 72; k++) dst[k] = grid_at(td, 264 + k);
+	}
+
+	int wmap[120], nw = 0;
+	for (int j = 0; j < 3; j++) {
+		for (int col = 0; col < 32; col++) {
+			for (int row = 0; row < 2; row++) {
+				int idx = row * 32 + CONV_PERM[col] - 24;
+				if (idx >= 0) wmap[nw++] = 3 * idx + j;
+			}
+		}
+	}
+
+	/* Narrower windows retain frequency-selective channel structure.
+	 * Each retry must pass the repetition gate, its own port CRC mask, and valid bw. */
+	static const uint8_t retry[][2] = {
+		{4, 17}, {4, 5}, {4, 2}, {2, 5}, {2, 17}, {1, 5}, {1, 17}
+	};
+	static const unsigned mask[3] = {0x0000u, 0xFFFFu, 0x5555u};
+	static const int ports[3] = {1, 2, 4};
+	static const int bw[6] = {6, 15, 25, 50, 75, 100};
+	const int vs3 = (PCI % 6) % 3;
+
+	for (unsigned ri = 0; ri < sizeof(retry) / sizeof(retry[0]); ri++) {
+		int rx_ports = retry[ri][0];
+		int span = retry[ri][1];
+		memcpy(hp0, raw0, sizeof(cplxf) * NCRS);
+		memcpy(hp1, raw1, sizeof(cplxf) * NCRS);
+		mib_smooth(hp0, ref, span);
+		mib_smooth(hp1, ref, span);
+		if (rx_ports == 4) {
+			memcpy(hp2, raw2, sizeof(cplxf) * NCRS);
+			memcpy(hp3, raw3, sizeof(cplxf) * NCRS);
+			mib_smooth(hp2, ref, span);
+			mib_smooth(hp3, ref, span);
+		}
+		int m = 0;
+		for (int l = 7; l <= 10; l++) {
+			const cplxf *src = pbch + (l - 7) * 72;
+			int ks[72], c = 0;
+			for (int k = 264; k < 336; k++) {
+				if ((l == 7 || l == 8) && (k % 3) == vs3) continue;
+				ks[c++] = k;
+			}
+			for (int q = 0; q + 1 < c; q += 2) {
+				int ka = ks[q], kb = ks[q + 1];
+				cplxf r0 = src[ka - 264], r1 = src[kb - 264];
+				cplxf h0 = 0.5f * (crs_interp(hp0, off0, ka) + crs_interp(hp0, off0, kb));
+				cplxf h1 = 0.5f * (crs_interp(hp1, off1, ka) + crs_interp(hp1, off1, kb));
+				if (rx_ports == 4 && (q / 2) % 2 == 0) {
+					h1 = 0.5f * (crs_interp(hp2, off2, ka) + crs_interp(hp2, off2, kb));
+				} else if (rx_ports == 4) {
+					h0 = h1;
+					h1 = 0.5f * (crs_interp(hp3, off3, ka) + crs_interp(hp3, off3, kb));
+				} else if (rx_ports == 1) {
+					h1 = 0.0f;
+				}
+				cplxf d0 = conjf(h0) * r0 + h1 * conjf(r1);
+				cplxf d1 = conjf(h0) * r1 - h1 * conjf(r0);
+				if (m + 4 <= 480) {
+					soft[m++] = crealf(d0); soft[m++] = cimagf(d0);
+					soft[m++] = crealf(d1); soft[m++] = cimagf(d1);
+				}
+			}
+		}
+		if (m != 480) return -21;
+		float energy = 0;
+		for (int e = 0; e < 480; e++) energy += soft[e] * soft[e];
+		srsran_sequence_state_t st;
+		srsran_sequence_state_init(&st, PCI);
+		float llr[120];
+		uint8_t bits[40];
+		for (int seg = 0; seg < 4; seg++) {
+			srsran_sequence_state_gen_f(&st, 1.0f, seq, 480);
+			for (int i = 0; i < 120; i++) acc[i] = 0;
+			for (int e = 0; e < 480; e++) acc[e % 120] += soft[e] * seq[e];
+			float combined = 0;
+			for (int i = 0; i < 120; i++) combined += acc[i] * acc[i];
+			if (!(combined > 1.25f * energy)) continue;
+			for (int i = 0; i < 120; i++) llr[wmap[i]] = acc[i];
+			(void)tb_viterbi(llr, 40, bits, tb, false, NULL);
+			unsigned crc = dl_crc16(bits, 24);
+			unsigned rx = 0;
+			for (int i = 0; i < 16; i++) rx = (rx << 1) | bits[24 + i];
+			for (int q = 0; q < 3; q++) {
+				if (ports[q] != rx_ports) continue;
+				if ((crc ^ mask[q]) == rx) {
+					unsigned v = 0;
+					for (int i = 0; i < 24; i++) v = (v << 1) | bits[i];
+					if (v == 0) continue;
+					int b3 = (int)(v >> 21) & 7;
+					if (b3 >= 6) continue;
+					mib->nprb = bw[b3];
+					mib->phich_ext = (int)(v >> 20) & 1;
+					mib->phich_res = (int)(v >> 18) & 3;
+					mib->sfn = (int)(((v >> 10) & 0xFF) << 2) | seg;
+					mib->ports = ports[q];
+					mib->ok = 1;
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
+}
+#endif
+
 DL_COLD int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib)
 {
-	int ret = mib_decode_once(words, n, start, mib, MIB_NORMAL, 0, 2);
+	int ret = mib_decode_once(words, n, start, mib, MIB_NORMAL);
 #if CONFIG_LTE_PHY_ANY_CELL
-	/* Preserve the original normal, FSTD and wide-smoothed attempts first. */
+	/* SFBC-FSTD (36.211 6.3.4.3): pairs alternate between ports 0/2 and 1/3.
+	 * Preserve the original normal and FSTD attempts first. */
 	if (!ret) {
-		ret = mib_decode_once(words, n, start, mib, MIB_FSTD, 0, 4);
+		ret = mib_decode_once(words, n, start, mib, MIB_FSTD);
 		if (ret == 1 && mib->ports != 4) {
 			memset(mib, 0, sizeof(*mib));
 			ret = 0;
 		}
 	}
-	if (!ret && mib_has_pilots(n, start)) {
-		/* Narrower windows retain frequency-selective channel structure.
-		 * Each retry must pass the repetition gate and its own port CRC mask. */
-		static const uint8_t retry[][2] = {
-			{4, 17}, {4, 5}, {4, 2}, {2, 5}, {2, 17}, {1, 5}, {1, 17}
-		};
-		for (unsigned i = 0; !ret && i < sizeof(retry) / sizeof(retry[0]); i++) {
-			ret = mib_decode_once(words, n, start, mib, MIB_SMOOTH,
-					      retry[i][1], retry[i][0]);
-		}
-	}
+	if (!ret && mib_has_pilots(n, start))
+		ret = mib_decode_smooth_retries(words, n, start, mib);
 #endif
 	return ret;
 }
