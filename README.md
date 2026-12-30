@@ -225,6 +225,8 @@ on the PC, and emergency calls are refused.
 - **Work in progress:** it has no radio certification. A product you sell today needs a certified modem.
 - **It cannot listen to calls or messages.** The scanner reads only what a cell announces to every phone.
 - **ESP32-S3 only.** It has the speed and the vector instructions this needs; other ESP32s are not supported.
+  For the original ESP32-WROOM-32D, [an independent fork](https://github.com/mcallistertad/NoModem/blob/feature/esp32-classic/docs/esp32-scan.md)
+  uses a computer to search for LTE and 5G NR synchronization signals. Read the fork's lab notes first, as ESP-SDR calibration can emit RF.
 - **Frequencies:** about 1840 to 2780 MHz, where many 4G and 5G networks are. [All bands](docs/bands.md)
 
 ## Help it reach 100 %
