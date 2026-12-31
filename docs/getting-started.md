@@ -44,11 +44,11 @@ gives you.
 | `heap` | Free internal RAM, its low point, and the unused stack of the scan task |
 
 **The table:** frequency, band, cell number (PCI), FDD or TDD, width and antenna ports (from the cell's MIB),
-signal (dB, relative to this board's input) and SNR. For 10, 15 and 20 MHz FDD cells and 15 and 20 MHz TDD cells with 2
-or 4 ports, `details` shows the cell's SIB1: its operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity;
+signal (dB, relative to this board's input) and SNR. For 10, 15 and 20 MHz FDD cells and 15 and 20 MHz TDD cells (1, 2
+or 4 ports), `details` shows the cell's SIB1: its operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity;
 TDD cells also their UL/DL configuration and special subframe pattern (`TDD config 2/7`). 15 and 20 MHz need
 a board with PSRAM (`details: 15/20 MHz cells need a board with PSRAM`). Other widths say `details: 10, 15 and 20
-MHz cells only for now`; 1-port cells say `details: 2- and 4-port cells only for now`. 10 MHz TDD cells give their
+MHz cells only for now`. 10 MHz TDD cells give their
 MIB only (`TDD: SIB1 of 10 MHz TDD cells not yet`); extended-CP cells (rare) may be missed, and TDD ones say `TDD
 extended CP: not supported`. Every cell also gets one `JSON` line.
 A very strong cell (for example one cabled to the board) also reaches the radio 16, 32 or 48 MHz away from its

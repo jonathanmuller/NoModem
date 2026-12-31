@@ -71,6 +71,8 @@ jobs:
           "$RUNNER_TEMP/cell_regs"
       - name: "lte_phy: four-port PBCH retry"
         run: sh components/common/lte_phy/tests/pbch.sh -fsanitize=address,undefined -fno-sanitize-recover=all
+      - name: "lte_phy: 1-port SIB1 (10/15/20 MHz)"
+        run: sh components/common/lte_phy/tests/sib1_1port.sh -fsanitize=address,undefined -fno-sanitize-recover=all
       - name: "lte20: PDSCH resource elements on odd PRB grids"
         run: |
           cc -std=c11 -Wall -Wextra -Icomponents/modem/lte20 scripts/test_lte20_grid.c -o "$RUNNER_TEMP/lte20_grid"

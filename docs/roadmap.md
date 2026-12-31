@@ -9,7 +9,7 @@ antenna and a PC are enough.
 |---|---|---|
 | SIB1 details for 20 MHz cells | Done with lte20's decoders; their work memory goes to PSRAM (boards without PSRAM: not enough internal RAM yet) | |
 | SIB1 details for 5 MHz cells (and 3 / 1.4 MHz) | 15 MHz done (lte20 at 75 PRB); today `details: 10, 15 and 20 MHz cells only for now`; the any-cell tables already cover 6-100 PRB | good first issue |
-| SIB1 for 1-port cells | 2- and 4-port cells (SFBC-FSTD) done; 1-port cells show `details: 2- and 4-port cells only for now` | good first issue |
+| SIB1 for 1-port cells | Done for 10, 15 and 20 MHz (single-port port-0 CRS and RE mapping across dl_rar and lte20) | |
 | Weak cells: MIB over several frames | One frame today: cells below about -4 dB SNR show `no MIB (weak?)` | |
 | TDD cells | MIB of TDD cells (normal CP) done, SIB1 of 15 and 20 MHz ones too, with the UL/DL configuration. 10 MHz TDD cells: no SIB1 yet (the 50 PRB decoder knows FDD's DCI 1A size only). Extended CP: not supported | |
 | Extended cyclic prefix | Rare; detection is weak today and there are no details | |

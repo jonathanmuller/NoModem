@@ -29,8 +29,10 @@ extern int l20_nprb;
 #define L20_ADV 12            /* FFT window start, 30.72 MS/s samples inside the cyclic prefix */
 #define L20_VSHIFT (LTE20_PCI % 6)
 #if CONFIG_LTE_PHY_ANY_CELL
+#define L20_ONE (l20_regs.ports == 1)  /* lte20_cell_set() */
 #define L20_FOUR (l20_regs.ports == 4) /* lte20_cell_set() */
 #else
+#define L20_ONE 0
 #define L20_FOUR 0
 #endif
 #define L20_BUFS 3

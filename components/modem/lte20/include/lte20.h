@@ -53,7 +53,7 @@ unsigned lte20_ul_mhz(unsigned band, unsigned dl_mhz);
 /* Subframe capture: lead + 14 symbols + a margin, across the three banks. */
 #define LTE20_SF_CAPTURE 41200U
 
-/* The cell to decode (any-cell builds, the scanner): PCI, antenna ports (2 or 4), the MIB's PHICH resource (0..3)
+/* The cell to decode (any-cell builds, the scanner): PCI, antenna ports (1, 2 or 4), the MIB's PHICH resource (0..3)
  * and duration, and its width: 75 (15 MHz) or 100 PRB, on the same 30.72 MS/s grid. Makes its REG tables. The
  * other builds make theirs in lte20_rx_sync(). 0, -EINVAL, -ENOTSUP, -ENOMEM. */
 int lte20_cell_set(int pci, int ports, int phich_res, bool phich_ext, int nprb);

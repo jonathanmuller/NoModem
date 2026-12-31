@@ -23,6 +23,21 @@ int main(void)
 	assert(lte20_pdsch_re_mask(1200, 47, true, false, 0) == 0);
 	assert(lte20_pdsch_re_mask(1200, 52, true, false, 0) == 0);
 	assert(lte20_pdsch_re_mask(1200, 53, true, false, 0) == 0xfffU);
-	puts("ok: PDSCH center-band resource elements");
+
+	/* 1-port CRS: 2 CRS REs per PRB (10 data REs); intersecting v=0 and v=3 gives the 2-port mask. */
+	for (int pci6 = 0; pci6 < 6; pci6++) {
+		const int v0 = pci6, v3 = (pci6 + 3) % 6, vs3 = pci6 % 3;
+		const unsigned m0 = lte20_pdsch_re_mask_1p(1200, 0, false, true, v0);
+		const unsigned m3 = lte20_pdsch_re_mask_1p(1200, 0, false, true, v3);
+		assert(__builtin_popcount(m0) == 10 && __builtin_popcount(m3) == 10);
+		assert((m0 & m3) == lte20_pdsch_re_mask(1200, 0, false, true, vs3));
+		assert((lte20_pdsch_re_mask_1p(900, 34, true, true, v0) &
+			lte20_pdsch_re_mask_1p(900, 34, true, true, v3)) ==
+		       lte20_pdsch_re_mask(900, 34, true, true, vs3));
+		assert((lte20_pdsch_re_mask_1p(900, 40, true, true, v0) &
+			lte20_pdsch_re_mask_1p(900, 40, true, true, v3)) ==
+		       lte20_pdsch_re_mask(900, 40, true, true, vs3));
+	}
+	puts("ok: PDSCH center-band and 1-port resource elements");
 	return 0;
 }

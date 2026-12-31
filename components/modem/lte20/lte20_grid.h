@@ -25,4 +25,12 @@ static inline unsigned lte20_pdsch_re_mask(int nsc, int prb, bool centre, bool c
 	return mask;
 }
 
+/* Data REs in one PRB for a single-port cell: port-0 CRS only (2 REs per PRB at vshift6 = (v + PCI % 6) % 6). */
+static inline unsigned lte20_pdsch_re_mask_1p(int nsc, int prb, bool centre, bool crs, int vshift6)
+{
+	unsigned mask = lte20_pdsch_re_mask(nsc, prb, centre, false, 0);
+	if (crs) mask &= ~(0x041U << vshift6);
+	return mask;
+}
+
 #endif

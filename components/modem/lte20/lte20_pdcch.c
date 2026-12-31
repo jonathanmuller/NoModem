@@ -59,7 +59,7 @@ int lte20_cell_set_tdd(bool tdd, int phich_m)
 int lte20_cell_set(int pci, int ports, int phich_res, bool phich_ext, int nprb)
 {
 	l20_tdd = false;
-	if (nprb != 75 && nprb != 100) return -ENOTSUP;
+	if ((nprb != 75 && nprb != 100) || (ports != 1 && ports != 2 && ports != 4)) return -ENOTSUP;
 	const int ret = lte20_init(); /* the bin map follows the width */
 
 	if (ret != 0) return ret;
@@ -110,6 +110,19 @@ static void reg_soft(const struct l20_control_state *cs, unsigned reg, float sof
 		return;
 	}
 	const cf rot = conjf(cs->rot[symbol]); /* on the channel instead of the two REs */
+
+#if CONFIG_LTE_PHY_ANY_CELL
+	if (L20_ONE) {
+		for (int i = 0; i < 4; i++) {
+			const cf h0 = l20_h(cs->h0, cs->first0, k[i]) * rot;
+			const cf x = conjf(h0) * l20_at(buf, k[i]);
+
+			soft[2 * i] = crealf(x);
+			soft[2 * i + 1] = cimagf(x);
+		}
+		return;
+	}
+#endif
 
 	for (int p = 0; p < 2; p++) {
 		const int a = k[2 * p], b = k[2 * p + 1];
@@ -565,7 +578,7 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	l20_job_wait();
 	if (have1) l20_fft_start(l20.fft[1]);
 	l20_crs(l20.fft[0], 2U * sf, 0, 0, cs->h0, &cs->first0);
-	l20_crs(l20.fft[0], 2U * sf, 0, 1, cs->h1, &cs->first1);
+	if (!L20_ONE) l20_crs(l20.fft[0], 2U * sf, 0, 1, cs->h1, &cs->first1);
 	{
 		/* SNR from neighbouring pilots, the mean phase step (timing) taken out. */
 		cf turn = 0;
@@ -582,7 +595,7 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 		out->snr_db = sig > noise && noise > 0.0f ? 10.0f * log10f((sig - noise) / noise) : 0.0f;
 	}
 	l20_crs_smooth(cs->h0);
-	l20_crs_smooth(cs->h1);
+	if (!L20_ONE) l20_crs_smooth(cs->h1);
 #if CONFIG_LTE_PHY_ANY_CELL
 	if (L20_FOUR) { /* ports 2 and 3 from symbol 1, before the PCFICH that also uses them */
 		if (!have1) return -ENODATA;
@@ -636,10 +649,11 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 		float p = 0;
 
 		for (int m = 0; m < L20_NCRS; m += 4) {
-			p += crealf(cs->h0[m] * conjf(cs->h0[m])) + crealf(cs->h1[m] * conjf(cs->h1[m]));
+			p += crealf(cs->h0[m] * conjf(cs->h0[m]));
+			if (!L20_ONE) p += crealf(cs->h1[m] * conjf(cs->h1[m]));
 		}
 		p /= (float)(L20_NCRS / 4);
-		s->scale = p > 0.0f ? 64.0f / p : 1.0f;
+		s->scale = p > 0.0f ? (L20_ONE ? 48.0f : 64.0f) / p : 1.0f;
 		s->floor = 6.0f; /* a full-power bit is about 24 */
 	}
 	rate_order(dci_bits + 16, s->order[0]);

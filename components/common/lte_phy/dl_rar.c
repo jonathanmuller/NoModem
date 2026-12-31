@@ -52,12 +52,15 @@ int esp_sdr_dl_get_pci(void) { return g_pci; }
 #define NCRS 100                 /* 2 per PRB * 50 */
 #define MAXPRB 110
 
-/* Antenna ports of the cell (esp_sdr_dl_set_ports(), any-cell builds): with 4, PCFICH, PDCCH and PDSCH are
- * SFBC-FSTD and ports 2/3's channels come from symbol 1's CRS (g_h2, g_h3). The sign-in builds stay 2-port. */
+/* Antenna ports of the cell (esp_sdr_dl_set_ports(), any-cell builds): with 1, PCFICH, PDCCH and PDSCH use
+ * single-port port 0 (10 data REs/PRB on CRS symbols); with 4, SFBC-FSTD and ports 2/3's channels come from
+ * symbol 1's CRS (g_h2, g_h3). The sign-in builds stay 2-port. */
 #if CONFIG_LTE_PHY_ANY_CELL
+#define ONE_PORT (cell_ports == 1)
 #define FOUR_PORTS (cell_ports == 4)
 static cplxf g_h2[NCRS], g_h3[NCRS];
 #else
+#define ONE_PORT 0
 #define FOUR_PORTS 0
 static cplxf g_h2[1], g_h3[1];
 #endif
@@ -207,6 +210,7 @@ struct dl_control_crs {
 };
 
 static cplxf crs_interp(const cplxf *h, int off, int k);
+static inline void single_port_soft(cplxf r, cplxf h, float soft[2], bool normalize);
 static inline void sfbc_pair(const cplxf *fft, const cplxf *h0, const cplxf *h1,
 			     int a, int b, float soft[4], bool normalize);
 static inline void sfbc_pair_samples(cplxf r0, cplxf r1, const cplxf *h0, const cplxf *h1,
@@ -232,9 +236,10 @@ static int pdsch_qpsk_bits(int subframe, int cfi, int rb_start, int nprb)
 	int last = rb_start + nprb < 28 ? rb_start + nprb : 28;
 	int center_prbs = last > first ? last - first : 0;
 	int elements = 0;
+	const int crs_res = ONE_PORT ? 10 : 8;
 	for (int l = cfi; l < NSYM; l++) {
 		int mapped_prbs = nprb - (pdsch_has_central_signals(subframe, l) ? center_prbs : 0);
-		elements += mapped_prbs * (pdsch_has_crs(l) ? 8 : 12);
+		elements += mapped_prbs * (pdsch_has_crs(l) ? crs_res : 12);
 	}
 	return 2 * elements;
 }
@@ -340,25 +345,31 @@ static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, i
 			grid = td;
 		}
 		int first = -1;
+		const int crs_off = (l == 4 || l == 11) ? (PCI + 3) % 6 : PCI % 6;
 		for (int sc=0; sc<nsc; sc++){
 			int kabs = sc0 + sc;
 			if (central && kabs >= 22 * 12 && kabs < 28 * 12) continue;
-			if (is_crs && (kabs % 3) == (PCI % 3)) continue;
+			if (is_crs && (ONE_PORT ? (kabs % 6) == crs_off : (kabs % 3) == (PCI % 3))) continue;
 			float bits[4];
 			int nbits = 2;
 			if (control) {
-				if (first < 0) {
-					first = kabs;
-					continue;
+				if (ONE_PORT) {
+					single_port_soft(grid_at(grid, kabs), crs_interp(control->h0, PCI % 6, kabs),
+							 bits, true);
+				} else {
+					if (first < 0) {
+						first = kabs;
+						continue;
+					}
+					if (FOUR_PORTS)
+						sfbc_fstd(grid_at(grid, first), grid_at(grid, kabs), control->h0, control->h1,
+							  first, kabs, pair & 1, bits, true);
+					else
+						sfbc_pair(grid, control->h0, control->h1, first, kabs, bits, true);
+					pair++;
+					first = -1;
+					nbits = 4;
 				}
-				if (FOUR_PORTS)
-					sfbc_fstd(grid_at(grid, first), grid_at(grid, kabs), control->h0, control->h1,
-						  first, kabs, pair & 1, bits, true);
-				else
-					sfbc_pair(grid, control->h0, control->h1, first, kabs, bits, true);
-				pair++;
-				first = -1;
-				nbits = 4;
 			} else {
 				cplxf y = grid_at(grid, kabs), h = invh[sc];
 				bits[0] = crealf(y) * crealf(h) - cimagf(y) * cimagf(h);
@@ -937,7 +948,10 @@ static int pcfich_from_grid(struct grid_ref td, const cplxf *hp0, const cplxf *h
 	float soft[32];
 	for (int p = 0; p < 8; p++) {
 		const int a = ks[2 * p], b = ks[2 * p + 1];
-		if (FOUR_PORTS)
+		if (ONE_PORT) {
+			single_port_soft(grid_ref_at(td, a), crs_interp(hp0, off0, a), soft + 4 * p, true);
+			single_port_soft(grid_ref_at(td, b), crs_interp(hp0, off0, b), soft + 4 * p + 2, true);
+		} else if (FOUR_PORTS)
 			sfbc_fstd(grid_ref_at(td, a), grid_ref_at(td, b), hp0, hp1, a, b, p & 1, soft + 4 * p, true);
 		else
 			sfbc_pair_samples(grid_ref_at(td, a), grid_ref_at(td, b), hp0, hp1, a, b,
@@ -1101,6 +1115,20 @@ static bool tb_viterbi(const float *llr, int nbits, uint8_t *out, uint64_t *tb, 
 	}
 }
 
+/* Single antenna port (port 0, 36.211 6.3.4.1): one RE as 2 soft bits. */
+static inline void single_port_soft(cplxf r, cplxf h, float soft[2], bool normalize)
+{
+	float hr = crealf(h), hi = cimagf(h), rr = crealf(r), ri = cimagf(r);
+	soft[0] = hr * rr + hi * ri;
+	soft[1] = hr * ri - hi * rr;
+	if (normalize) {
+		float power = hr * hr + hi * hi;
+		float gain = power > 1e-9f ? 1.0f / power : 0.0f;
+		soft[0] *= gain;
+		soft[1] *= gain;
+	}
+}
+
 /* SFBC matched filter of one RE pair, given each port's channel summed over the pair. */
 static inline void sfbc_soft(cplxf r0, cplxf r1, cplxf x, cplxf y, float soft[4], bool normalize)
 {
@@ -1192,6 +1220,12 @@ static inline void crs_interp_reg(const cplxf *h, int off, const int k[4], cplxf
 static inline void pdcch_reg_soft(const cplxf r[4], const int k[4], const cplxf *h0,
 				  const cplxf *h1, float soft[8], bool normalize)
 {
+	if (ONE_PORT) {
+		cplxf g0[4];
+		crs_interp_reg(h0, PCI % 6, k, g0);
+		for (int m = 0; m < 4; m++) single_port_soft(r[m], g0[m], soft + 2 * m, normalize);
+		return;
+	}
 	if (FOUR_PORTS) {
 		sfbc_fstd(r[0], r[1], h0, h1, k[0], k[1], false, soft, normalize);
 		sfbc_fstd(r[2], r[3], h0, h1, k[2], k[3], true, soft + 4, normalize);
