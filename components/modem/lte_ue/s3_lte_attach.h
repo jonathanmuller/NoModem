@@ -48,7 +48,7 @@ enum { S3_LTE_SRB1_CONTROL_BYTES = 8 };
 enum {
 	/* AMD PDUs kept: one SDU's, or a DRB session's previous and current query's. */
 	S3_LTE_RLC_RETX_PDUS = 40,
-	S3_LTE_RLC_RETX_QUEUE = 4,	/* NACKed PDUs or byte ranges waiting */
+	S3_LTE_RLC_RETX_QUEUE = 16,	/* NACKed PDUs or byte ranges waiting */
 	S3_LTE_RLC_MAX_RETX = 4,	/* retransmissions of one AMD PDU (maxRetxThreshold here) */
 	S3_LTE_RLC_POLLS = 4,		/* t-PollRetransmit expiries per SDU */
 	S3_LTE_RLC_CONFIRMED = 255,	/* polls: none any more, the cell has it all */

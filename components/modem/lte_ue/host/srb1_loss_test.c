@@ -401,6 +401,89 @@ static void after_release(void)
 	s3_lte_up_set_sink(NULL, NULL);
 }
 
+static uint8_t nack12_sdu[160], nack12_rx[160];
+static size_t nack12_rx_len;
+
+static void nack12_deliver(void *context, const uint8_t *sdu, size_t size)
+{
+	(void)context;
+	if (size <= sizeof(nack12_rx)) {
+		memcpy(nack12_rx, sdu, size);
+		nack12_rx_len = size;
+	}
+}
+
+static void twelve_nacks(void)
+{
+	struct s3_lte_rlc_retx rec = {.first_sn = 1};
+	struct s3_lte_srb1_tx tx = {.pdcp = nack12_sdu, .length = sizeof(nack12_sdu),
+				    .next_sequence = 1, .report_buffer = true, .retx = &rec};
+	struct s3_lte_rlc_am_rx rx = {.vr_r = 1};
+	struct s3_lte_srb1_tb block;
+	uint8_t mac[64], st[32], dropped[24] = {0}, resent[24][16] = {{0}};
+	unsigned seq = 0, sent = 0, dropped_bytes = 0, resent_bytes = 0, dup_bytes = 0, unique_sns = 0;
+
+	for (size_t i = 0; i < sizeof(nack12_sdu); i++) nack12_sdu[i] = (uint8_t)(i * 13U + 5U);
+	nack12_rx_len = 0;
+	/* 160 B SDU over 11 B grants (21 AMD PDUs, SN 1..21). Drop SN 9..20 (12 PDUs, overlapping the 8-slot HARQ ring). */
+	while (tx.submitted < tx.length && seq < 40U) {
+		const unsigned proc = seq % 8U, ndi = (seq / 8U) & 1U;
+		if (s3_lte_srb1_prepare(&tx, proc, ndi, 0, mac, 11, &block) < 0) break;
+		s3_lte_srb1_transmitted(&tx, proc, &block);
+		s3_lte_srb1_feedback(&tx, proc, 1);
+		seq++;
+		size_t n = 0;
+		const uint8_t *rlc = ul_srb1(mac, 11, &n);
+		if (!rlc || block.control) continue;
+		sent++;
+		if (block.sequence >= 9U && block.sequence <= 20U) {
+			dropped[block.sequence] = block.bytes;
+			dropped_bytes += block.bytes;
+			continue;
+		}
+		(void)s3_lte_rlc_am_rx_pdu(&rx, rlc, n, nack12_deliver, NULL);
+	}
+	const int sn = s3_lte_rlc_am_status(&rx, st, sizeof(st));
+	struct s3_lte_rlc_status status = {0};
+	const int prc = sn > 0 ? s3_lte_rlc_status_parse(st, (size_t)sn, &status) : -1;
+	const unsigned queued = prc == 0 ? s3_lte_srb1_acked(&tx, &status, 100) : 0;
+	check(sent == 21U && prc == 0 && status.nacks == 12U && queued == 12U,
+	      "STATUS carries 12 NACKs and queues all 12 without truncation");
+	(void)s3_lte_srb1_tick(&tx, 101, t_poll);
+	while ((rec.queued || tx.submitted < tx.length) && seq < 80U) {
+		const unsigned proc = seq % 8U, ndi = (seq / 8U) & 1U;
+		if (s3_lte_srb1_prepare(&tx, proc, ndi, 0, mac, 11, &block) < 0) break;
+		s3_lte_srb1_transmitted(&tx, proc, &block);
+		s3_lte_srb1_feedback(&tx, proc, 1);
+		seq++;
+		if (!block.control) {
+			for (unsigned b = 0; b < block.bytes; b++) {
+				const unsigned off = block.so + b;
+				if (block.sequence >= 24U || off >= 16U || !dropped[block.sequence] || resent[block.sequence][off]) {
+					dup_bytes++;
+				} else {
+					resent[block.sequence][off] = 1U;
+				}
+			}
+			resent_bytes += block.bytes;
+		}
+		size_t n = 0;
+		const uint8_t *rlc = ul_srb1(mac, 11, &n);
+		if (rlc && !block.control) (void)s3_lte_rlc_am_rx_pdu(&rx, rlc, n, nack12_deliver, NULL);
+	}
+	for (unsigned s = 0; s < 24U; s++) {
+		unsigned got_b = 0;
+		for (unsigned off = 0; off < 16U; off++) got_b += resent[s][off];
+		if (got_b && got_b == dropped[s]) unique_sns++;
+	}
+	(void)s3_lte_srb1_tick(&tx, 102, t_poll);
+	check(unique_sns == 12U && resent_bytes == dropped_bytes && dup_bytes == 0U,
+	      "12 NACKed PDUs resent once each (96 B exact, 0 B duplicated)");
+	check(tx.acknowledged == sizeof(nack12_sdu), "acknowledged bytes equal exact SDU length (160 of 160)");
+	check(nack12_rx_len == sizeof(nack12_sdu) && !memcmp(nack12_rx, nack12_sdu, sizeof(nack12_sdu)),
+	      "receiver reassembles 160 B SDU byte-for-byte after 12 resends");
+}
+
 int main(void)
 {
 	for (unsigned k = 0; k < replies; k++) {
@@ -420,6 +503,8 @@ int main(void)
 	for (unsigned lost = 2; lost < 9; lost++) whole &= bearer_status(lost);
 	check(whole, "bearer down, a cell that drops a STATUS naming a PDU never sent");
 	check(hole_named(), "a hole that stays is named to the cell now and then, not at each chance");
+	printf("--- Twelve simultaneous NACKs\n");
+	twelve_nacks();
 	printf("\nsrb1_loss: %s (%d checks failed)\n", failures ? "FAIL" : "PASS", failures);
 	return failures != 0;
 }
