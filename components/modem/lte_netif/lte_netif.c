@@ -140,6 +140,10 @@ static bool duplicate(const uint8_t *ip, size_t len, uint32_t *hash)
  * large segments instead of 48-byte ones. TCP checksum updated in place (RFC 1624). */
 #ifdef CONFIG_LTE_RADIO_3G
 enum { dl_mss = CONFIG_LTE_NETIF_MTU - 40 };	/* it takes packets of up to 768 bytes (umts_link.h: UMTS_SDU), slowly; longer ones are dropped */
+#elif defined(CONFIG_LTE_CELL_20MHZ)
+/* One LTE turbo code block is 6144 bits (768 B, dl->tb); cap MSS and advertised TCP window so the eNB
+ * never bundles two segments into a multi-code-block TB that lte20_pdsch() cannot decode. */
+enum { dl_mss = 480 };
 #else
 enum { dl_mss = 1400 };
 #endif
@@ -173,6 +177,28 @@ static void syn_mss(uint8_t *ip, size_t len)
 		i += tcp[i + 1];
 	}
 }
+
+#ifdef CONFIG_LTE_CELL_20MHZ
+/* Cap advertised TCP receive window to dl_mss (one segment in flight) with RFC 1624 checksum update. */
+static void clamp_tcp_win(uint8_t *ip, size_t len)
+{
+	const size_t ihl = (size_t)(ip[0] & 15U) * 4U;
+	if ((ip[0] >> 4) != 4U || ip[9] != 6U || ihl < 20U || len < ihl + 20U) return;
+	uint8_t *tcp = ip + ihl;
+	const uint16_t old = (uint16_t)((unsigned)tcp[14] << 8 | tcp[15]);
+	if (old <= (uint16_t)dl_mss) return;
+	uint32_t sum = (uint16_t)~(uint16_t)((unsigned)tcp[16] << 8 | tcp[17]);
+	sum += (uint16_t)~old;
+	sum += (uint16_t)dl_mss;
+	sum = (sum & 0xffffU) + (sum >> 16);
+	sum = (sum & 0xffffU) + (sum >> 16);
+	const uint16_t check = (uint16_t)~sum;
+	tcp[14] = (uint8_t)(dl_mss >> 8);
+	tcp[15] = (uint8_t)(dl_mss & 0xffU);
+	tcp[16] = (uint8_t)(check >> 8);
+	tcp[17] = (uint8_t)(check & 0xffU);
+}
+#endif
 
 static void remember(const uint8_t *ip, uint32_t hash)
 {
@@ -275,7 +301,12 @@ static esp_err_t lte_transmit(void *handle, void *buffer, size_t len)
 	}
 	out.size = (uint16_t)len;
 	memcpy(out.ip, buffer, len);
-	if (len >= 20) syn_mss(out.ip, len);
+	if (len >= 20) {
+		syn_mss(out.ip, len);
+#ifdef CONFIG_LTE_CELL_20MHZ
+		clamp_tcp_win(out.ip, len);
+#endif
+	}
 	if (xQueueSend(lte.queue, &out, 0) != pdTRUE) {
 		lte.stats.ul_drop++;
 		return ESP_ERR_NO_MEM;
