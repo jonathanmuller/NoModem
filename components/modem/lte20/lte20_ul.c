@@ -10,9 +10,6 @@
 enum {
 	shift_max = 49,       /* msg3_real_stage_shift_rb */
 	pusch_max_prb = 8,    /* the PUSCH encoder's limit */
-	/* m = 48: slot 0 on PRB 24, slot 1 on PRB 25 of the 50 PRB grid, next to the carrier (weakest interpolation
-	 * image). */
-	pucch_render_m = 48,
 };
 #define pucch_per_prb (36U / LTE20_DELTA_SHIFT) /* resources per PRB: 12 shifts x 3 covers (nCS-AN 0) */
 
@@ -33,9 +30,12 @@ unsigned lte20_ul_mhz(unsigned band, unsigned dl_mhz)
 
 int lte20_pusch_map(unsigned rb_start, unsigned rb_count, unsigned *render_rb, int *shift_rb)
 {
-	if (rb_count < 1 || rb_count > pusch_max_prb || rb_start + rb_count > LTE20_NPRB) return -EINVAL;
-	int render = LTE20_RENDER_PRB / 2 - (int)rb_count / 2;
-	int shift = (int)rb_start - LTE20_RENDER_OFFSET - render;
+	const unsigned nprb = lte20_nprb(), rprb = lte20_render_prb();
+	const int roff = lte20_render_offset();
+
+	if (rb_count < 1 || rb_count > pusch_max_prb || rb_start + rb_count > nprb) return -EINVAL;
+	int render = (int)(rprb / 2U) - (int)rb_count / 2;
+	int shift = (int)rb_start - roff - render;
 
 	if (shift > shift_max) {
 		render += shift - shift_max;
@@ -51,21 +51,26 @@ int lte20_pusch_map(unsigned rb_start, unsigned rb_count, unsigned *render_rb, i
 
 static struct esp_sdr_pucch1a_config pucch_config(unsigned resource, unsigned subframe, bool render)
 {
+	const unsigned rprb = lte20_render_prb();
+	const unsigned rm = rprb - 2U;
+
 	return (struct esp_sdr_pucch1a_config){
 		.pci = LTE20_PCI, .resource = (uint16_t)resource, .subframe = (uint8_t)subframe,
 		.delta_shift = LTE20_DELTA_SHIFT, .cyclic_shifts = 0,
 		.group_hopping = lte20_sib2.group_hopping, .cut = lte20_sib2.srs_ack && esp_sdr_srs_subframe(&lte20_sib2, subframe),
-		/* Cyclic shift and cover do not depend on the PRB: only m moves to pucch_render_m. */
-		.bandwidth_prbs = render ? LTE20_RENDER_PRB : LTE20_NPRB,
-		.cqi_prbs = render ? (uint8_t)(pucch_render_m - resource / pucch_per_prb) : LTE20_NRB_CQI,
+		/* Cyclic shift and cover do not depend on the PRB: only m moves to rm. */
+		.bandwidth_prbs = (uint8_t)(render ? rprb : lte20_nprb()),
+		.cqi_prbs = render ? (uint8_t)(rm - resource / pucch_per_prb) : LTE20_NRB_CQI,
 	};
 }
 
 int lte20_pucch_stage(uint16_t resource, unsigned subframe, bool ack, float cfo_hz, size_t counts[3])
 {
+	const unsigned rm = lte20_render_prb() - 2U;
+	const int roff = lte20_render_offset();
 	unsigned prb[2], rendered[2];
 
-	if (resource / pucch_per_prb > pucch_render_m) return -EINVAL;
+	if (resource / pucch_per_prb > rm) return -EINVAL;
 	const struct esp_sdr_pucch1a_config cell = pucch_config(resource, 0, false),
 					    render = pucch_config(resource, subframe, true);
 	int ret = esp_sdr_pucch1a_prb(&cell, prb);
@@ -73,8 +78,8 @@ int lte20_pucch_stage(uint16_t resource, unsigned subframe, bool ack, float cfo_
 	if (ret == 0) ret = esp_sdr_pucch1a_prb(&render, rendered);
 	if (ret == 0) ret = esp_sdr_pucch1a_stage(&render, ack, cfo_hz, counts);
 	if (ret == 0) {
-		ret = msg3_real_bank_shift_slots((int)prb[0] - LTE20_RENDER_OFFSET - (int)rendered[0],
-						 (int)prb[1] - LTE20_RENDER_OFFSET - (int)rendered[1]);
+		ret = msg3_real_bank_shift_slots((int)prb[0] - roff - (int)rendered[0],
+						 (int)prb[1] - roff - (int)rendered[1]);
 	}
 	return ret;
 }

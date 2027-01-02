@@ -25,9 +25,7 @@ struct l20_control_state l20_cs;
 #endif
 struct lte20_carrier lte20_carrier;
 float l20_cfo_hz;
-#if CONFIG_LTE_PHY_ANY_CELL
 int l20_nprb = LTE20_NPRB;
-#endif
 
 static unsigned rev_bits(unsigned v, unsigned bits)
 {

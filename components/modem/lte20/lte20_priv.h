@@ -10,14 +10,10 @@
 typedef float complex cf;
 
 #define L20_NFFT 2048
-/* The cell's PRBs: 100, or 75 or 100 from lte20_cell_set() (any-cell builds); subcarriers and CRS per port and
+/* The cell's PRBs: 75 or 100 from lte20_rx_sync() or lte20_cell_set(); subcarriers and CRS per port and
  * symbol follow. Arrays take the 100 PRB maximum. */
-#if CONFIG_LTE_PHY_ANY_CELL
 extern int l20_nprb;
 #define L20_NPRB l20_nprb
-#else
-#define L20_NPRB LTE20_NPRB
-#endif
 #define L20_NSC (12 * L20_NPRB)
 #define L20_NCRS (2 * L20_NPRB)
 #define L20_NSC_MAX (12 * LTE20_NPRB)

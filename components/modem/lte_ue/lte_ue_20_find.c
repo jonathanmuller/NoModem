@@ -56,7 +56,8 @@ static int look(const int32_t (*ranges)[2], int count, int step, int32_t *khz, i
 
 		for (int i = 0; i < found; i++) {
 			const float v = c[i].signal_db - (c[i].nprb ? 0.0f : 1000.0f);
-			bool skip = c[i].layout != CS_FDD_NORMAL || (c[i].nprb && (c[i].nprb != LTE20_NPRB || c[i].ports != 2));
+			bool skip = c[i].layout != CS_FDD_NORMAL ||
+				    (c[i].nprb && ((c[i].nprb != 75 && c[i].nprb != LTE20_NPRB) || c[i].ports != 2));
 
 			for (int k = 0; k < n; k++) skip |= khz[k] == c[i].khz;
 			if (!skip && v > top) top = v, best = i;
@@ -87,7 +88,7 @@ int32_t ue20_cell(void)
 {
 	/* The centres a 20 MHz carrier can have (10 MHz inside the band's edges) where the uplink is tunable too (its PRACH
 	 * LO, 7 MHz lower, from 1840 MHz): bands 7, 1 / 65 / 23, 2 / 25. */
-	static const int32_t bands[][2] = {{2620000 + 10000, 2690000 - 10000}, {2120000, 2190000}, {1940000, 1985000}};
+	static const int32_t bands[][2] = {{2627000, 2683000}, {2120000, 2190000}, {1937000, 1985000}};
 	int32_t last[1][2] = {{0, 0}};
 
 	if (found.at >= found.n) found.at = 0, found.turns++;

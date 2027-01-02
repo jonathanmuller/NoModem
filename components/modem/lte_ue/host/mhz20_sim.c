@@ -13,6 +13,10 @@
 #include "lte20_priv.h"
 #include "tower_dl.h"
 
+/* mhz20_sim links without lte20_front.c (under --unresolved-symbols=ignore-all). */
+int l20_nprb = LTE20_NPRB;
+void l20_bins(void) {}
+
 
 /* ---- the cell ---- */
 static struct {
@@ -625,7 +629,7 @@ uint8_t lte20_pmi_seen, lte20_pmi_sent;
 const struct s3_lte_ded *__real_s3_softsim_ded(void);
 const struct s3_lte_ded *__wrap_s3_softsim_ded(void)
 {
-	static const struct s3_lte_ded d = {.n = 1, .sr = 1, .sr_index = 8, .sr_resource = 40, .aperiodic = 5, .beta = 0xacf};
+	static const struct s3_lte_ded d = {.n = 1, .sr = 1, .sr_index = 8, .sr_resource = 40, .aperiodic = 5, .beta = 0xacf, .tm = 4};
 	if (cfg.lab && place.sr) return &place;
 	return cfg.asks && s3_softsim_bearer() ? &d : __real_s3_softsim_ded();
 }

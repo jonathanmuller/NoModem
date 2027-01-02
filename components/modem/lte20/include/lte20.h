@@ -38,6 +38,12 @@ enum {
 	/* The preamble is made for 50 PRB / RB 7 (2.7 MHz under the carrier): on 100 PRB that place is RB 7 + 25. */
 	LTE20_PRACH_FIXTURE_RB = 7 + LTE20_RENDER_OFFSET,
 };
+/* Active cell bandwidth in PRBs ({75, 100}; updated by lte20_rx_sync()/lte20_cell_set()). */
+extern int l20_nprb;
+static inline unsigned lte20_nprb(void) { return (unsigned)l20_nprb; }
+static inline unsigned lte20_render_prb(void) { return (l20_nprb & 1) ? 51U : (unsigned)LTE20_RENDER_PRB; }
+static inline int lte20_render_offset(void) { return (l20_nprb - (int)lte20_render_prb()) / 2; }
+static inline float lte20_prach_fixture_rb(void) { return 7.0f + 0.5f * (float)(l20_nprb - LTE20_RENDER_PRB); }
 /* The uplink MHz of a downlink in an FDD band (36.101 table 5.5-1), 0: band not known here or out of the radio's
  * reach. */
 unsigned lte20_ul_mhz(unsigned band, unsigned dl_mhz);
@@ -143,7 +149,7 @@ struct lte20_cell {
 /* LO to the downlink and the analog low-pass of the 40 MS/s captures. */
 int lte20_rx_tune(void);
 /* Sync on lte20_carrier.pci (carrier centre, 16 MS/s, 10 MHz code): frame timing, SFN, and from the MIB the REG
- * tables. 0, -ENOMSG, -ENOTSUP (MIB not 100 PRB / 2 ports / normal PHICH duration). */
+ * tables. 0, -ENOMSG, -ENOTSUP (MIB not 75 or 100 PRB / 2 ports / normal PHICH duration). */
 int lte20_rx_sync(struct lte20_cell *cell);
 /* The cycle count at which subframe sf_abs starts at the antenna (the send side's time base). */
 uint64_t lte20_rx_cycle(const struct lte20_cell *cell, uint32_t sf_abs);
