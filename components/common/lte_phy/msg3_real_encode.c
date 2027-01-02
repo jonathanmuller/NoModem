@@ -360,23 +360,78 @@ out:
   return ret;
 }
 
-/* Precompute the pending CCCH message for the two cell grant families. */
-static uint8_t rach_bits[4][2][12 * 48 * 2];
+/* Precompute the pending CCCH message for the common cell grant families.
+ * Packed per-RV sizes: (3,0)=864, (4,5)=1152, (2,2)=576, (1,5)=288 B (2880 B/RV, 11520 B total). */
+struct rach_cache_family {
+  uint8_t l_crbs;
+  uint8_t mcs;
+  uint16_t offset;
+};
+
+static const struct rach_cache_family rach_families[] = {
+  {3U, 0U, 0U},
+  {4U, 5U, 12U * 36U * 2U},
+  {2U, 2U, 12U * (36U + 48U) * 2U},
+  {1U, 5U, 12U * (36U + 48U + 24U) * 2U},
+};
+
+enum {
+  rach_rv_count = 4U,
+  rach_base_families = 2U,
+  rach_all_families = (unsigned)(sizeof(rach_families) / sizeof(rach_families[0])),
+  rach_rv_bytes_base = 12U * (36U + 48U) * 2U,
+  rach_rv_bytes_full = 12U * (36U + 48U + 24U + 12U) * 2U,
+};
+
+static uint8_t *rach_bits;
+static uint8_t rach_cached_families;
+static uint16_t rach_rv_stride;
 static uint8_t rach_request[ESP_SDR_MSG3_CCCH_BYTES];
 static bool rach_bits_ready;
 
 static bool rach_cache_matches(const uint8_t *request)
 {
-  return rach_bits_ready && memcmp(rach_request, request, sizeof(rach_request)) == 0;
+  return rach_bits_ready && rach_bits != NULL &&
+         memcmp(rach_request, request, sizeof(rach_request)) == 0;
 }
 
-static int rach_bit_cache_index(uint32_t l_crbs, uint32_t mcs)
+static void rach_cache_alloc(void)
 {
-#if !CONFIG_LTE_CELL_20MHZ /* that phone prepares none: their 9 KB stay out of its image */
-  if (l_crbs == 3 && mcs == 0) return 0;
-  if (l_crbs == 4 && mcs == 5) return 1;
+  if (rach_bits != NULL) return;
+#if defined(ESP_PLATFORM) && CONFIG_SPIRAM
+  rach_bits = heap_caps_malloc((size_t)rach_rv_count * rach_rv_bytes_full,
+                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (rach_bits != NULL) {
+    rach_cached_families = rach_all_families;
+    rach_rv_stride = rach_rv_bytes_full;
+    return;
+  }
 #endif
-  return -1;
+#if !defined(ESP_PLATFORM)
+  rach_bits = sdr_malloc((size_t)rach_rv_count * rach_rv_bytes_full);
+  if (rach_bits != NULL) {
+    rach_cached_families = rach_all_families;
+    rach_rv_stride = rach_rv_bytes_full;
+  }
+#elif !CONFIG_LTE_CELL_20MHZ
+  /* Without PSRAM, keep only the two 10 MHz families in internal RAM (8064 B). */
+  rach_bits = sdr_malloc((size_t)rach_rv_count * rach_rv_bytes_base);
+  if (rach_bits != NULL) {
+    rach_cached_families = rach_base_families;
+    rach_rv_stride = rach_rv_bytes_base;
+  }
+#endif
+}
+
+static const uint8_t *rach_cache_lookup(uint32_t rv, uint32_t l_crbs, uint32_t mcs, const uint8_t *request)
+{
+  if (!rach_cache_matches(request) || rv >= rach_rv_count) return NULL;
+  for (uint8_t i = 0; i < rach_cached_families; i++) {
+    if (rach_families[i].l_crbs == l_crbs && rach_families[i].mcs == mcs) {
+      return rach_bits + (size_t)rv * rach_rv_stride + rach_families[i].offset;
+    }
+  }
+  return NULL;
 }
 
 int msg3_real_prepare_rach_request(const uint8_t *request)
@@ -386,19 +441,20 @@ int msg3_real_prepare_rach_request(const uint8_t *request)
   int worker = sdr_phy_worker_start();
   if (worker != 0) return worker;
   if (lte_phy_mem_init() != 0) return -ENOMEM;
-  if (rach_cache_matches(request)) return 0;
+  rach_cache_alloc();
+  if (rach_cached_families == 0U || rach_cache_matches(request)) return 0;
 
   rach_bits_ready = false;
   pusch_arena_reset();
   g_msg3_ready = false;
-  for (uint32_t rv = 0; rv < sizeof(rach_bits) / sizeof(rach_bits[0]); rv++) {
-    int ret = ulsch_build_interleaved(rach_bits[rv][0], srsran_ra_tbs_from_idx(0, 3),
-                                     36, 2, rv, NULL, request, NULL);
-    if (ret == 0) {
-      ret = ulsch_build_interleaved(rach_bits[rv][1], srsran_ra_tbs_from_idx(5, 4),
-                                    48, 2, rv, NULL, request, NULL);
+  for (uint32_t rv = 0; rv < rach_rv_count; rv++) {
+    for (uint8_t i = 0; i < rach_cached_families; i++) {
+      const struct rach_cache_family *f = &rach_families[i];
+      int ret = ulsch_build_interleaved(rach_bits + (size_t)rv * rach_rv_stride + f->offset,
+                                        srsran_ra_tbs_from_idx(f->mcs, f->l_crbs),
+                                        (uint32_t)f->l_crbs * SRSRAN_NRE, 2U, rv, NULL, request, NULL);
+      if (ret != 0) return ret;
     }
-    if (ret != 0) return ret;
   }
   memcpy(rach_request, request, sizeof(rach_request));
   rach_bits_ready = true;
@@ -451,10 +507,9 @@ static int pusch_encode_to(const struct esp_sdr_pusch_allocation *grant,
   if (!scrambled) return -ENOMEM;
 
   const uint8_t *interleaved = scrambled;
-  int index = rach_bit_cache_index(l_crbs, mcs);
-  if (!mac_pdu && !grant->tbs_bytes && !grant->cqi_len && !grant->ack_len && !grant->cut && index >= 0 &&
-      rach_cache_matches(request)) {
-    interleaved = rach_bits[rv][index];
+  if (!mac_pdu && !grant->tbs_bytes && !grant->cqi_len && !grant->ack_len && !grant->cut) {
+    const uint8_t *cached = rach_cache_lookup(rv, l_crbs, mcs, request);
+    if (cached != NULL) interleaved = cached;
   }
   int q_ack = 0;
   if (interleaved == scrambled) {
