@@ -50,6 +50,8 @@ unsigned lte20_ul_mhz(unsigned band, unsigned dl_mhz);
 #define LTE20_LEAD_SAMPLES 400U
 /* Control capture: lead + 3 symbols + a margin, in one bank. */
 #define LTE20_CTRL_SAMPLES 9600U
+/* Single-slot RAR capture: lead + 8 symbols + a margin, enough for slot-0 CRS and early turbo decode. */
+#define LTE20_RAR_CAPTURE 23600U
 /* Subframe capture: lead + 14 symbols + a margin, across the three banks. */
 #define LTE20_SF_CAPTURE 41200U
 
@@ -72,6 +74,7 @@ int lte20_init(void);
 #define LTE20_WANT_UL 0x2U    /* DCI 0 for rnti (C-RNTI or temporary C-RNTI) */
 #define LTE20_WANT_PHICH 0x4U /* PHICH for (phich_prb, phich_dmrs) */
 #define LTE20_WANT_FAST 0x8U  /* the UE space before the common space, wide candidates first */
+#define LTE20_WANT_CSS 0x20U  /* common search space only */
 
 struct lte20_dl_grant {
 	uint16_t rnti;

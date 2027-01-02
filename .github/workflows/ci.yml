@@ -88,6 +88,8 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             -Icomponents/modem/lte20 components/modem/lte20/host/dvrb_1c_test.c -o "$RUNNER_TEMP/dvrb_1c_test"
           "$RUNNER_TEMP/dvrb_1c_test"
+      - name: "lte20: RAR early slot-0 decode, >=296-bit TB, and full-subframe fallback"
+        run: sh components/modem/lte20/host/rar_early_test.sh
       - name: "esp_sdr: PLL settings, turns on a chip that warms up"
         run: sh components/common/esp_sdr/host/run.sh
       - name: "board_xtal: the crystal over the temperature"
