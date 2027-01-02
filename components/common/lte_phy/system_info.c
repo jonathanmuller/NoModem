@@ -188,9 +188,13 @@ bool esp_sdr_srs_subframe(const struct esp_sdr_sib2_rach *c, unsigned sf)
 
 bool esp_sdr_srs_cuts(const struct esp_sdr_sib2_rach *c, unsigned nprb, unsigned sf, unsigned rb, unsigned n)
 {
-	/* 36.211 5.5.3.2: m_SRS,0 for 41 to 60 and for 81 to 110 blocks, in the middle. */
-	static const uint8_t band[2][8] = {{48, 48, 40, 36, 32, 24, 20, 16}, {96, 96, 80, 72, 64, 60, 48, 48}};
-	const unsigned wide = band[nprb > 60U][c->srs >> 4 & 7U], first = nprb / 2U - wide / 2U;
+	/* 36.211 5.5.3.2: m_SRS,0 for 41 to 60, 61 to 80 and 81 to 110 blocks, in the middle. */
+	static const uint8_t band[3][8] = {
+		{48, 48, 40, 36, 32, 24, 20, 16},
+		{72, 64, 60, 48, 48, 40, 36, 32},
+		{96, 96, 80, 72, 64, 60, 48, 48},
+	};
+	const unsigned wide = band[(nprb > 60U) + (nprb > 80U)][c->srs >> 4 & 7U], first = nprb / 2U - wide / 2U;
 	return esp_sdr_srs_subframe(c, sf) && rb < first + wide && rb + n > first;
 }
 

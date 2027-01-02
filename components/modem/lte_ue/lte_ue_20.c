@@ -389,6 +389,31 @@ static bool ack_bit(uint32_t tx_sf)
 	return a.cur->pad || (read != 0U && n > read && n <= read + 2U * copy_sf);
 }
 
+/* Aperiodic CQI/PMI payload sizing (36.212 5.2.2.6) for modes 3-0 (4) and 3-1 (5) on 75/100 PRB, 2 ports. */
+static int aperiodic_cqi_fill(struct esp_sdr_pusch_allocation *alloc)
+{
+	const unsigned mode = a.sr.cqi_aperiodic;
+	if (mode != 4U && mode != 5U) return -ENOTSUP;
+	const unsigned subbands = (radio_nprb + 7U) / 8U;
+	const unsigned tm = a.sr.tm;
+	const unsigned pmi_bits = mode == 5U && tm == 4U ? 2U : 0U;
+	const unsigned len = 4U + 2U * subbands + pmi_bits;
+	const uint64_t bits = ((uint64_t)cqi_wideband << (len - 4U)) |
+			      (pmi_bits ? (uint64_t)(radio_pmi_seen & 3U) : 0ULL);
+	if (len > 56U) return -ENOTSUP;
+	const uint8_t cqi_idx = (a.sr.beta & 15U) >= 2U ? (uint8_t)(a.sr.beta & 15U) : 15U;
+	const uint8_t ri_idx = ((a.sr.beta >> 4) & 15U) < 13U ? (uint8_t)((a.sr.beta >> 4) & 15U) : 12U;
+	alloc->cqi_len = (uint8_t)len;
+	alloc->cqi_bits = bits;
+	alloc->beta_cqi_index = cqi_idx;
+	if (tm == 3U || tm == 4U) {
+		alloc->ri_len = 1U;
+		alloc->ri_bit = 0U;
+		alloc->beta_ri_index = ri_idx;
+	}
+	return 0;
+}
+
 static int ul_stage(uint32_t tx_sf)
 {
 	int size = ul_plan(tx_sf, &st.render, st.mac, &st.block);
@@ -399,12 +424,8 @@ static int ul_stage(uint32_t tx_sf)
 
 	st.cut = alloc.cut = esp_sdr_srs_cuts(&lte20_sib2, radio_nprb, tx_sf, a.nar ? a.miss.rb_start : radio_nprb / 2U, a.pred_nprb);
 
-	if (a.pred_mcs == 29U) { /* mode 3-1 (36.212 table 5.2.2.6.2-2), rank 1: wideband CQI, 13 subbands the same, the PMI in use */
-		alloc.cqi_len = 32;
-		alloc.cqi_bits = (uint64_t)cqi_wideband << 28 | radio_pmi_seen;
-		alloc.beta_cqi_index = a.sr.beta & 15U;
-		alloc.ri_len = 1;
-		alloc.beta_ri_index = (a.sr.beta >> 4) & 15U;
+	if (a.pred_mcs == 29U) {
+		if (aperiodic_cqi_fill(&alloc) != 0) return -ENOTSUP;
 	} else {
 		alloc.rv = st.block.rv;
 		alloc.ack_len = st.ack = ack_bit(tx_sf);
@@ -692,7 +713,10 @@ static void ded_take(void)
 	}
 	if (d->aperiodic) a.sr.cqi_aperiodic = d->aperiodic;
 	if (d->beta) a.sr.beta = d->beta;
-	if (d->tm) esp_sdr_dl_set_tm(d->tm);
+	if (d->tm) {
+		a.sr.tm = d->tm;
+		esp_sdr_dl_set_tm(d->tm);
+	}
 }
 
 /* A reply for the oldest received SRB1 PDU (or the follow-up of the last one), once the transmitter is free. */
@@ -776,7 +800,7 @@ static uint32_t cqi_aim(uint32_t from)
 {
 	const uint32_t t = a.cq_at + (from - a.cq_at + 7U) / 8U * 8U;
 
-	return a.cq_at != 0U && a.sr.cqi_aperiodic == 5U && t <= a.cq_at + 40U ? t : 0U;
+	return a.cq_at != 0U && (a.sr.cqi_aperiodic == 4U || a.sr.cqi_aperiodic == 5U) && t <= a.cq_at + 40U ? t : 0U;
 }
 
 static void cqi_row(uint32_t t)
@@ -1192,6 +1216,12 @@ static void session(struct rach_dl_state *dl)
 	}
 }
 
+static unsigned active_rapid(void)
+{
+	return lte20_sib2.group_a_preambles > 0U ?
+	       MIN((unsigned)rapid, (unsigned)lte20_sib2.group_a_preambles - 1U) : (unsigned)rapid;
+}
+
 /* PRACH, RAR and the Msg3 (MAC PDU from ccch). 0 with *rar and the Msg3's subframe in *msg3_sf. */
 static int rach20(const uint8_t *ccch, uint8_t *block, size_t cap, struct esp_sdr_rar *rar,
 		  uint32_t *msg3_sf)
@@ -1207,7 +1237,7 @@ static int rach20(const uint8_t *ccch, uint8_t *block, size_t cap, struct esp_sd
 		prach_sf++;
 	}
 	/* The preamble is made for RB 7 of 50 PRB (phy10_prach.c). */
-	const float shift_hz = prach_cfo + ((float)LTE20_PRACH_RB - LTE20_PRACH_FIXTURE_RB) * lte_rb_hz +
+	const float shift_hz = prach_cfo + ((float)LTE20_PRACH_RB - lte20_prach_fixture_rb()) * lte_rb_hz +
 			       (LTE20_UL_MHZ - LTE20_PRACH_LO_MHZ) * 1e6f;
 	int ret = lte_fire_prach(preamble, shift_hz, (uint32_t)lte20_rx_cycle(&cell, prach_sf), LTE20_PRACH_LO_MHZ, LTE20_DL_MHZ);
 
@@ -1219,7 +1249,7 @@ static int rach20(const uint8_t *ccch, uint8_t *block, size_t cap, struct esp_sd
 	int found = -1;
 
 	for (int i = 0; i < count; i++) {
-		if (rars[i].rapid == rapid) found = i;
+		if (rars[i].rapid == active_rapid()) found = i;
 	}
 	if (found < 0) return -ENOMSG;
 	*rar = rars[found];
@@ -1229,7 +1259,7 @@ static int rach20(const uint8_t *ccch, uint8_t *block, size_t cap, struct esp_sd
 	int shift = 0;
 	uint32_t tx_sf = 0;
 
-	ret = riv_to_rb(riv, LTE20_NPRB, &rb_start, &rb_count) ? -EINVAL : lte20_pusch_map(rb_start, rb_count, &render_rb, &shift);
+	ret = riv_to_rb(riv, lte20_nprb(), &rb_start, &rb_count) ? -EINVAL : lte20_pusch_map(rb_start, rb_count, &render_rb, &shift);
 	for (k = 0; ret == 0 && k < ARRAY_SIZE(redundancy); k++) {
 		tx_sf = rar_sf + 6U + delay + 8U * k;
 		if ((int64_t)(lte20_rx_cycle(&cell, tx_sf) - sdr_cycles64()) > 8400 * (int64_t)cycles_per_us) break;
@@ -1408,7 +1438,7 @@ static int sync20(void)
 			ret = radio_prepare();
 		}
 		if (ret == 0) ret = lte20_rx_sync(&cell);
-		if (ret == -ENOTSUP && cell.nprb != LTE20_NPRB) (void)lte_wrong_width(cell.nprb);
+		if (ret == -ENOTSUP && cell.nprb != 75 && cell.nprb != LTE20_NPRB) (void)lte_wrong_width(cell.nprb);
 		off = cell.cfo_hz;
 	}
 	if (ret == 0) xtal_learned = true;
@@ -1570,7 +1600,7 @@ static int access20(uint8_t *block, size_t cap, bool here)
 	 * write, -EAGAIN: the next attempt uses it). */
 	if (ret == 0) ret = lte20_sib2.prach_index < 16U ? 0 : -ENOTSUP;
 	preamble = lte_prach_preamble(lte_ue_get());
-	if (ret == 0) ret = preamble ? phy10_prach_prepare(lte_ue_get(), lte20_sib2.root, lte20_sib2.zcz, rapid) : -ENODEV;
+	if (ret == 0) ret = preamble ? phy10_prach_prepare(lte_ue_get(), lte20_sib2.root, lte20_sib2.zcz, active_rapid()) : -ENODEV;
 	if (ret == 0) ret = lte20_tune_all(&a.rest); /* the uplink is known now */
 	if (ret != 0) return ret;
 	s3_softsim_msg3(ccch);

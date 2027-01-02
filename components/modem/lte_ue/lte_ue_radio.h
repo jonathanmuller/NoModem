@@ -24,10 +24,10 @@ enum {
 	radio_grant_words = LTE20_CTRL2_SAMPLES, /* a capture for a look at our grant and the PHICH */
 	radio_control_words = LTE20_CTRL_SAMPLES, /* for a whole control region */
 	radio_block_words = LTE20_SF_CAPTURE,     /* for a subframe with its block */
-	radio_nprb = LTE20_NPRB,
-	radio_render_prb = LTE20_RENDER_PRB,       /* the width the PUSCH is rendered on */
-	radio_render_offset = LTE20_RENDER_OFFSET, /* and where that grid starts in the cell's */
 };
+#define radio_nprb lte20_nprb()
+#define radio_render_prb lte20_render_prb()
+#define radio_render_offset lte20_render_offset()
 
 /* The cell's clock (lte20_rx_sync fills it). */
 static struct lte20_cell cell;

@@ -36,8 +36,9 @@ struct lte_regs l20_regs = {.phich = phich_regs, .pdcch = {pdcch_regs, pdcch_reg
  * 3, and the 2-bit DAI; reserved for SI-RNTI but sent): 31 and 30, not ambiguous either. */
 #define dci_bits (15 + L20_RIV_BITS + (l20_tdd ? 3 : 0))
 
-/* The bits of the transmission mode's own format at 100 PRB, two ports: 1 (39), 2A (48) or 2 (51); none is an ambiguous size. */
-#define dci2_bits (1 + 25 + (lte_dl_tm == 3 ? 22 : lte_dl_tm == 4 ? 25 : 13))
+/* The bits of the transmission mode's own format at 75 or 100 PRB, two ports: 1 (33/39), 2A (42/48) or 2 (45/51). */
+#define dci_groups ((L20_NPRB + 3) / 4)
+#define dci2_bits (1 + dci_groups + (lte_dl_tm == 3 ? 22 : lte_dl_tm == 4 ? 25 : 13))
 
 bool l20_tdd;
 
@@ -470,10 +471,8 @@ uint8_t lte20_pmi_seen, lte20_pmi_sent;
 
 static bool parse_2(const uint8_t *b, uint16_t rnti, struct lte20_dl_grant *g)
 {
-	enum { P = 4, groups = LTE20_NPRB / P, type1_bits = groups - 3 };
-	const bool on[2] = {!(field(b + 32, 5) == 0U && field(b + 38, 2) == 1U),
-			    !(field(b + 40, 5) == 0U && field(b + 46, 2) == 1U)};
-	const int tb = on[0] ? 0 : 1;
+	const unsigned P = 4U, groups = (unsigned)dci_groups, type1_bits = groups - 3U;
+	const unsigned off = 1U + groups;
 
 	memset(g, 0, sizeof(*g));
 	if (b[0] == 0U) {
@@ -481,30 +480,40 @@ static bool parse_2(const uint8_t *b, uint16_t rnti, struct lte20_dl_grant *g)
 			for (unsigned j = 0; b[1 + i] && j < P; j++) prb_set(g, i * P + j);
 		}
 	} else {
-		/* 36.213 7.1.6.2: subset p holds every P-th group; the shift moves the 22-bit window to its end. */
+		/* 36.213 7.1.6.2: subset p holds every P-th group; shift moves type1_bits window to subset end. */
 		const unsigned p = field(b + 1, 2);
-		const unsigned subset = p == 0U ? 28U : 24U; /* PRBs of the subset at 100 PRB */
-		const unsigned shift = b[3] ? subset - type1_bits : 0U;
+		unsigned subset = 0U;
+
+		for (unsigned i = p; i < groups; i += P) {
+			subset += MIN(P, (unsigned)L20_NPRB - i * P);
+		}
+		const unsigned shift = (b[3] && subset > type1_bits) ? subset - type1_bits : 0U;
 
 		for (unsigned i = 0; i < type1_bits; i++) {
-			if (b[4 + i]) prb_set(g, ((i + shift) / P) * P * P + p * P + (i + shift) % P);
+			const unsigned idx = i + shift;
+
+			if (b[4 + i]) prb_set(g, (idx / P) * P * P + p * P + (idx % P));
 		}
 	}
 	if (!prb_done(g)) return false;
 	g->rnti = rnti;
 	if (lte_dl_tm != 3 && lte_dl_tm != 4) {
-		g->mcs = (uint8_t)field(b + 26, 5);
-		g->harq = (uint8_t)field(b + 31, 3);
-		g->ndi = b[34];
-		g->rv = (uint8_t)field(b + 35, 2);
+		g->mcs = (uint8_t)field(b + off, 5);
+		g->harq = (uint8_t)field(b + off + 5U, 3);
+		g->ndi = b[off + 8U];
+		g->rv = (uint8_t)field(b + off + 9U, 2);
 		return mcs_tbs(g);
 	}
+	const bool on[2] = {!(field(b + off + 6U, 5) == 0U && field(b + off + 12U, 2) == 1U),
+			    !(field(b + off + 14U, 5) == 0U && field(b + off + 20U, 2) == 1U)};
+	const int tb = on[0] ? 0 : 1;
+
 	if (!on[0] && !on[1]) return false;
-	g->harq = (uint8_t)field(b + 28, 3);
-	g->mcs = (uint8_t)field(b + 32 + 8 * tb, 5);
-	g->ndi = b[37 + 8 * tb];
-	g->rv = (uint8_t)field(b + 38 + 8 * tb, 2);
-	g->precoding = lte_dl_tm == 4 ? (uint8_t)field(b + 48, 3) : 0U; /* 2A with one block: transmit diversity */
+	g->harq = (uint8_t)field(b + off + 2U, 3);
+	g->mcs = (uint8_t)field(b + off + 6U + 8U * (unsigned)tb, 5);
+	g->ndi = b[off + 11U + 8U * (unsigned)tb];
+	g->rv = (uint8_t)field(b + off + 12U + 8U * (unsigned)tb, 2);
+	g->precoding = lte_dl_tm == 4 ? (uint8_t)field(b + off + 22U, 3) : 0U; /* 2A with one block: transmit diversity */
 	if (g->precoding == 5U) g->precoding = (uint8_t)(1U + lte20_pmi_sent);
 	if (g->precoding >= 1U && g->precoding <= 4U) lte20_pmi_seen = (uint8_t)(g->precoding - 1U);
 	g->unsupported = (on[0] && on[1]) || g->precoding > 4U;
@@ -518,13 +527,14 @@ static bool parse_0(const uint8_t *b, struct lte20_ul_grant *g)
 	memset(g, 0, sizeof(*g));
 	g->hopping = b[1];
 	uint32_t rb, nprb;
-	if (riv_to_rb(field(b + 2, 13), LTE20_NPRB, &rb, &nprb)) return false;
+	if (riv_to_rb(field(b + 2, L20_RIV_BITS), (uint32_t)L20_NPRB, &rb, &nprb)) return false;
+	const int uoff = 2 + L20_RIV_BITS;
 	g->rb_start = (uint8_t)rb;
 	g->nprb = (uint8_t)nprb;
-	g->mcs = (uint8_t)field(b + 15, 5);
-	g->ndi = b[20];
-	g->dmrs = (uint8_t)field(b + 23, 3);
-	g->cqi = b[26];
+	g->mcs = (uint8_t)field(b + uoff, 5);
+	g->ndi = b[uoff + 5];
+	g->dmrs = (uint8_t)field(b + uoff + 8, 3);
+	g->cqi = b[uoff + 11];
 	return true;
 }
 
