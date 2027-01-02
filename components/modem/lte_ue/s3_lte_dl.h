@@ -53,7 +53,7 @@ int s3_lte_dl_mac_demux(const uint8_t *pdu, size_t size, struct s3_lte_dl_mac *m
 enum {
 	S3_LTE_RLC_SN_MOD = 1024,
 	S3_LTE_RLC_RX_WINDOW = 32,	/* SNs tracked beyond VR(R). */
-	S3_LTE_RLC_MAX_NACKS = 8,
+	S3_LTE_RLC_MAX_NACKS = 16,
 };
 
 static inline bool s3_lte_rlc_is_data(const uint8_t *pdu, size_t size)
