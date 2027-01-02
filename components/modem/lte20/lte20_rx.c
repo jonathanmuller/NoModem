@@ -238,7 +238,10 @@ static int rx_block(struct lte20_cell *cell, uint32_t sf_abs, uint16_t rnti, uin
 int lte20_rx_block(struct lte20_cell *cell, uint32_t sf_abs, uint16_t rnti, uint8_t *out, size_t cap,
 		   struct lte20_control *control)
 {
-	return rx_block(cell, sf_abs, rnti, LTE20_WANT_DL, out, cap, control);
+	const bool fast_rar = rnti >= 1U && rnti <= 10U && cell->cal_known[1];
+	const uint8_t want = fast_rar ? (LTE20_WANT_DL | LTE20_WANT_CSS) : LTE20_WANT_DL;
+
+	return rx_block(cell, sf_abs, rnti, want, out, cap, control);
 }
 
 int lte20_rx_sib1(struct lte20_cell *cell, uint32_t sf_abs, uint8_t *out, size_t cap,
